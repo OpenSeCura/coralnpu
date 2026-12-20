@@ -1,0 +1,2 @@
+#pragma once
+// Freestanding stub for Gemma kernels that include <algorithm> without using it.

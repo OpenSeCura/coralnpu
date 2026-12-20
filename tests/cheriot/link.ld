@@ -71,13 +71,14 @@ SECTIONS {
   _stack_bottom = _stack_top - _stack_size;
   ASSERT(_rw_end <= _stack_bottom, "RW section overlaps stack")
 
-  /* Fail at link time if static capability relocations are emitted, since
-   * start.S intentionally omits cheri_init_globals. */
+  /* Fail at link time if static capability relocations or .got captable
+   * entries are emitted (e.g. if .rw exceeds +/-2 KiB from cgp midpoint),
+   * since start.S intentionally omits cheri_init_globals. */
   .cap_relocs_check : {
-    *(.__cap_relocs __cap_relocs .chericap .chericap.*)
+    *(.__cap_relocs __cap_relocs .chericap .chericap.* .got .got.*)
   } > RAM
   ASSERT(SIZEOF(.cap_relocs_check) == 0,
-         "Static capability relocations require cheri_init_globals")
+         "Static capability relocations or .got require cheri_init_globals")
 
   /DISCARD/ : {
     *(.eh_frame .eh_frame.*)

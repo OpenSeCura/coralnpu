@@ -27,12 +27,13 @@ SIM         ?= ../../bazel-bin/tests/cheriot/sim/mpact_secure_coral
 VLEN_BITS   ?= 256
 SIM_FLAGS   ?= --vlen_bits=$(VLEN_BITS)
 
-BUILD_DIR := build
+BUILD_DIR  := build
 KERNEL_DIR := ../cocotb/rvv/ml_ops/gemma_kernels
 
 ARCH_FLAGS := --target=riscv32-unknown-elf \
               -march=rv32emfc_zve32f_zvfbfmin_zicsr_xcheriot \
-              -mabi=cheriot-baremetal
+              -mabi=cheriot-baremetal \
+              -mstrict-align
 
 COMMON_FLAGS := $(ARCH_FLAGS) -O2 -ffreestanding -fno-math-errno \
                 -ffunction-sections -fdata-sections \
@@ -42,22 +43,36 @@ CXXFLAGS := $(COMMON_FLAGS) -std=c++17 -nostdinc++ \
             -fno-exceptions -fno-rtti \
             -Iinclude -I. -I$(KERNEL_DIR)
 
+# Keep on-target scalar reference loops genuinely scalar (also avoids an
+# upstream CHERIoT-LLVM assert in RISCVTTIImpl::isLegalMaskedGatherScatter).
+TEST_CXXFLAGS := $(CXXFLAGS) -fno-vectorize -fno-slp-vectorize
+
 ASFLAGS  := $(ARCH_FLAGS) -I.
 
-LDFLAGS  := $(ARCH_FLAGS) -fuse-ld=lld -nostdlib -T link.ld \
-            -Wl,--gc-sections -Wl,-Map=$(BUILD_DIR)/test_residual_add.map
+LDFLAGS_BASE := $(ARCH_FLAGS) -fuse-ld=lld -nostdlib -T link.ld \
+                -Wl,--gc-sections
 
-ELF := $(BUILD_DIR)/test_residual_add.elf
-BIN := $(BUILD_DIR)/test_residual_add.bin
+SHIM_HDRS := include/cstddef include/cmath include/cstdint include/algorithm
 
-OBJS := $(BUILD_DIR)/start.o \
-        $(BUILD_DIR)/trap.o \
-        $(BUILD_DIR)/rvv_residual_add.o \
-        $(BUILD_DIR)/test_residual_add.o
+KERNELS := residual_add matmul rms_norm tanh_gelu_mul flashattention int8_matmul
 
-.PHONY: all build-sim check-sim test test-all disasm clean
+KERNEL_SRC_residual_add   := rvv_residual_add.cc
+KERNEL_SRC_matmul         := rvv_matmul.cc
+KERNEL_SRC_rms_norm       := rvv_rms_norm.cc
+KERNEL_SRC_tanh_gelu_mul  := rvv_tanh_gelu_mul.cc
+KERNEL_SRC_flashattention := rvv_flashattention_kernel.cc
+KERNEL_SRC_int8_matmul    := rvv_int8_matmul.cc
 
-all: $(ELF) $(BIN)
+ELFS := $(addprefix $(BUILD_DIR)/test_,$(addsuffix .elf,$(KERNELS)))
+BINS := $(addprefix $(BUILD_DIR)/test_,$(addsuffix .bin,$(KERNELS)))
+
+.DELETE_ON_ERROR:
+
+.PHONY: all build-sim check-sim test test-all clean \
+        $(addprefix test-,$(KERNELS)) \
+        $(addprefix disasm-,$(KERNELS))
+
+all: $(ELFS) $(BINS)
 
 build-sim:
 	cd ../.. && bazel build //tests/cheriot/sim:mpact_secure_coral
@@ -78,29 +93,40 @@ $(BUILD_DIR)/start.o: start.S | $(BUILD_DIR)
 $(BUILD_DIR)/trap.o: trap.S | $(BUILD_DIR)
 	$(CXX) $(ASFLAGS) -c $< -o $@
 
-$(BUILD_DIR)/rvv_residual_add.o: $(KERNEL_DIR)/rvv_residual_add.cc $(KERNEL_DIR)/rvv_common_vec.h include/cstddef | $(BUILD_DIR)
-	$(CXX) $(CXXFLAGS) -c $< -o $@
+define KERNEL_RULES
+$(BUILD_DIR)/kernel_$(1).o: $(KERNEL_DIR)/$(KERNEL_SRC_$(1)) $(KERNEL_DIR)/rvv_common_vec.h $(SHIM_HDRS) | $(BUILD_DIR)
+	$(CXX) $(CXXFLAGS) -c $$< -o $$@
 
-$(BUILD_DIR)/test_residual_add.o: test_residual_add.cc harness.h | $(BUILD_DIR)
-	$(CXX) $(CXXFLAGS) -c $< -o $@
+$(BUILD_DIR)/test_$(1).o: test_$(1).cc harness.h $(SHIM_HDRS) | $(BUILD_DIR)
+	$(CXX) $(TEST_CXXFLAGS) -c $$< -o $$@
 
-$(ELF): $(OBJS) link.ld
-	$(CXX) $(LDFLAGS) $(OBJS) -o $@
+$(BUILD_DIR)/test_$(1).elf: $(BUILD_DIR)/start.o $(BUILD_DIR)/trap.o $(BUILD_DIR)/kernel_$(1).o $(BUILD_DIR)/test_$(1).o link.ld
+	$(CXX) $(LDFLAGS_BASE) -Wl,-Map=$(BUILD_DIR)/test_$(1).map $$(filter %.o,$$^) -o $$@
 
-$(BIN): $(ELF)
-	$(OBJCOPY) -O binary $< $@
-	@size=$$(stat -c%s $@); echo "Flat binary size: $$size bytes"; \
-	  if [ "$$size" -ge 65536 ]; then echo "ERROR: flat binary >= 64 KiB" >&2; exit 1; fi
+$(BUILD_DIR)/test_$(1).bin: $(BUILD_DIR)/test_$(1).elf
+	$(OBJCOPY) -O binary $$< $$@
+	@size=$$$$(stat -c%s $$@); echo "$(1): flat binary size = $$$$size bytes"; \
+	  if [ "$$$$size" -ge 65536 ]; then rm -f $$@; echo "ERROR: $(1) flat binary >= 64 KiB" >&2; exit 1; fi
 
-test: $(ELF) $(BIN) check-sim
-	$(SIM) $(SIM_FLAGS) $(ELF)
+test-$(1): $(BUILD_DIR)/test_$(1).elf $(BUILD_DIR)/test_$(1).bin check-sim
+	$(SIM) $(SIM_FLAGS) $(BUILD_DIR)/test_$(1).elf
 
-test-all: $(ELF) $(BIN) check-sim
-	$(SIM) --vlen_bits=256 --log_traps $(ELF)
-	$(SIM) --vlen_bits=128 --log_traps $(ELF)
+disasm-$(1): $(BUILD_DIR)/test_$(1).elf
+	$(OBJDUMP) -d -h $$<
+endef
 
-disasm: $(ELF)
-	$(OBJDUMP) -d -h $(ELF)
+$(foreach k,$(KERNELS),$(eval $(call KERNEL_RULES,$(k))))
+
+test: $(addprefix test-,$(KERNELS))
+
+test-all: all check-sim
+	@set -e; \
+	for vlen in 256 128; do \
+	  for k in $(KERNELS); do \
+	    echo "=== Running test_$$k (VLEN=$$vlen) ==="; \
+	    $(SIM) --vlen_bits=$$vlen --log_traps $(BUILD_DIR)/test_$$k.elf; \
+	  done; \
+	done
 
 clean:
 	rm -rf $(BUILD_DIR)
