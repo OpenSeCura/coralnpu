@@ -57,6 +57,7 @@ inline constexpr uint32_t kCapExTag         = 0x02;
 inline constexpr uint32_t kCapExPermitLoad  = 0x12;
 inline constexpr uint32_t kCapExPermitStore = 0x13;
 inline constexpr uint32_t kCanaryBits       = 0xdeadbeefU;
+inline constexpr uint16_t kCanaryBf16Bits   = 0xdeadU;
 
 inline constexpr size_t kUartThrWordOffset = 0x00 / sizeof(uint32_t);
 inline constexpr size_t kUartLsrWordOffset = 0x14 / sizeof(uint32_t);
@@ -261,6 +262,120 @@ inline int8_t PrngInt8(uint32_t *state, int8_t lo, int8_t hi) {
   const uint32_t span = static_cast<uint32_t>(static_cast<int32_t>(hi) - lo) + 1U;
   return static_cast<int8_t>(static_cast<int32_t>(lo) +
                              static_cast<int32_t>(NextPrng(state) % span));
+}
+
+// Widens a BF16 bit pattern (stored as uint16_t) to IEEE-754 float32.
+inline float Bf16ToFloat(uint16_t bits) { return BitsToFloat(static_cast<uint32_t>(bits) << 16); }
+
+static_assert(sizeof(__bf16) == sizeof(uint16_t) && alignof(__bf16) == alignof(uint16_t),
+              "__bf16 layout must match uint16_t");
+
+// Pointer-only casts from uint16_t capabilities to __bf16 at kernel boundaries.
+inline const __bf16 *AsBf16(const uint16_t *p) { return reinterpret_cast<const __bf16 *>(p); }
+inline __bf16 *AsBf16(uint16_t *p) { return reinterpret_cast<__bf16 *>(p); }
+
+// Rounds an IEEE-754 float32 to BF16 using Round-to-Nearest-Ties-to-Even (RNE).
+// Uses pure uint32_t/uint16_t operations so test TUs emit zero scalar Zfbfmin.
+inline uint16_t FloatToBf16Rne(float x) {
+  const uint32_t bits = FloatToBits(x);
+  // Canonicalize any NaN to positive BF16 qNaN (0x7fc0), matching RISC-V.
+  if ((bits & 0x7fffffffU) > 0x7f800000U) {
+    return 0x7fc0U;
+  }
+  // Preserve +/-Inf without carrying into NaN.
+  if ((bits & 0x7f800000U) == 0x7f800000U) {
+    return static_cast<uint16_t>(bits >> 16);
+  }
+  const uint32_t lsb = (bits >> 16) & 1U;
+  return static_cast<uint16_t>((bits + 0x7fffU + lsb) >> 16);
+}
+
+// Returns a deterministic BF16 value (as uint16_t) in [-scale, scale).
+inline uint16_t PrngBf16(uint32_t *state, float scale = 1.0f) {
+  return FloatToBf16Rne(PrngFloat(state, scale));
+}
+
+// Logs a BF16 hex mismatch and fails via tohost.
+[[noreturn]] inline __attribute__((noinline)) void FailBf16Mismatch(const char *kind, size_t idx,
+                                                                    uint16_t actual,
+                                                                    uint16_t expected,
+                                                                    uint32_t fail_code,
+                                                                    const char *msg) {
+  UartPuts(kind);
+  UartPuts(" at i=");
+  UartPutDec(static_cast<uint32_t>(idx));
+  UartPuts(" actual=");
+  UartPutHex32(actual);
+  UartPuts(" expected=");
+  UartPutHex32(expected);
+  UartPutc('\n');
+  Fail(fail_code, msg);
+}
+
+// Checks bit-exact equality across n BF16 elements stored as uint16_t.
+inline __attribute__((noinline)) void AssertExactBf16(const uint16_t *actual,
+                                                      const uint16_t *expected, size_t n,
+                                                      uint32_t fail_code, const char *msg) {
+  for (size_t i = 0; i < n; ++i) {
+    if (actual[i] != expected[i]) {
+      FailBf16Mismatch("MISMATCH", i, actual[i], expected[i], fail_code, msg);
+    }
+  }
+}
+
+// Checks finite BF16 values and |actual - expected| <= atol + rtol*|expected|.
+inline __attribute__((noinline)) void AssertAllCloseBf16(const uint16_t *actual,
+                                                         const uint16_t *expected, size_t n,
+                                                         float atol, float rtol, uint32_t fail_code,
+                                                         const char *msg) {
+  for (size_t i = 0; i < n; ++i) {
+    const float a = Bf16ToFloat(actual[i]);
+    const float e = Bf16ToFloat(expected[i]);
+    if (!IsFinite(a) || !IsFinite(e)) {
+      FailBf16Mismatch("NON-FINITE", i, actual[i], expected[i], fail_code, msg);
+    }
+    const float diff = __builtin_fabsf(a - e);
+    const float tol  = atol + rtol * __builtin_fabsf(e);
+    if (diff > tol) {
+      FailBf16Mismatch("MISMATCH", i, actual[i], expected[i], fail_code, msg);
+    }
+  }
+}
+
+// Verifies software BF16 RNE conversion across ties-to-even, subnormals,
+// overflow, signed zeros, infinities, NaNs, and round-trip widening.
+inline void CheckBf16HelpersSelfTest(uint32_t fail_code) {
+  struct Case {
+    uint32_t f32_bits;
+    uint16_t expected_bf16;
+  };
+  static constexpr Case kCases[] = {
+      {0x00000000U, 0x0000U},  // +0.0
+      {0x80000000U, 0x8000U},  // -0.0
+      {0x00008000U, 0x0000U},  // subnormal tie -> even 0
+      {0x00008001U, 0x0001U},  // subnormal above tie -> min subnormal
+      {0x00018000U, 0x0002U},  // subnormal odd tie -> even 2
+      {0x007f8000U, 0x0080U},  // subnormal carry -> min normal
+      {0x3f808000U, 0x3f80U},  // +1.0 tie -> even
+      {0x3f818000U, 0x3f82U},  // +1.0+1ulp tie -> even
+      {0xbf808000U, 0xbf80U},  // -1.0 tie -> even
+      {0xbf818000U, 0xbf82U},  // -1.0-1ulp tie -> even
+      {0x7f7f8000U, 0x7f80U},  // +max finite overflow -> +Inf
+      {0xff7f8000U, 0xff80U},  // -max finite overflow -> -Inf
+      {0x7f800000U, 0x7f80U},  // +Inf
+      {0xff800000U, 0xff80U},  // -Inf
+      {0x7fc01234U, 0x7fc0U},  // qNaN -> canonical qNaN
+      {0xff800001U, 0x7fc0U},  // negative sNaN -> canonical qNaN
+  };
+  for (size_t i = 0; i < sizeof(kCases) / sizeof(kCases[0]); ++i) {
+    const uint16_t got = FloatToBf16Rne(BitsToFloat(kCases[i].f32_bits));
+    if (got != kCases[i].expected_bf16) {
+      FailBf16Mismatch("BF16_SELF_TEST", i, got, kCases[i].expected_bf16, fail_code,
+                       "FloatToBf16Rne self-check failed");
+    }
+  }
+  AssertTrue(FloatToBits(Bf16ToFloat(0x3fc0U)) == 0x3fc00000U, fail_code + 1,
+             "Bf16ToFloat self-check failed");
 }
 
 // Checks finite values and |actual[i] - expected[i]| <= atol + rtol*|expected[i]|.

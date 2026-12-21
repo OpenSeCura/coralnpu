@@ -30,12 +30,19 @@ SIM_FLAGS   ?= --vlen_bits=$(VLEN_BITS)
 BUILD_DIR  := build
 KERNEL_DIR := ../cocotb/rvv/ml_ops/gemma_kernels
 
-ARCH_FLAGS := --target=riscv32-unknown-elf \
-              -march=rv32emfc_zve32f_zvfbfmin_zicsr_xcheriot \
-              -mabi=cheriot-baremetal \
-              -mstrict-align
+TARGET_ABI_FLAGS := --target=riscv32-unknown-elf \
+                    -mabi=cheriot-baremetal \
+                    -mstrict-align
 
-COMMON_FLAGS := $(ARCH_FLAGS) -O2 -ffreestanding -fno-math-errno \
+ARCH_FLAGS := $(TARGET_ABI_FLAGS) \
+              -march=rv32emfc_zve32f_zvfbfmin_zicsr_xcheriot
+
+# Only rvv_bf16_matmul.cc requires scalar Zfbfmin and widening Zvfbfwma; keep
+# start.o, trap.o, all test_*.o, and every other kernel on baseline ARCH_FLAGS.
+BF16_WMA_ARCH_FLAGS := $(TARGET_ABI_FLAGS) \
+                       -march=rv32emfc_zve32f_zfbfmin_zvfbfmin_zvfbfwma_zicsr_xcheriot
+
+COMMON_FLAGS := -O2 -ffreestanding -fno-math-errno \
                 -ffunction-sections -fdata-sections \
                 -Wall -Wextra -Werror
 
@@ -47,26 +54,37 @@ CXXFLAGS := $(COMMON_FLAGS) -std=c++17 -nostdinc++ \
 # upstream CHERIoT-LLVM assert in RISCVTTIImpl::isLegalMaskedGatherScatter).
 TEST_CXXFLAGS := $(CXXFLAGS) -fno-vectorize -fno-slp-vectorize
 
-ASFLAGS  := $(ARCH_FLAGS) -I.
+ASFLAGS  := -I.
 
-LDFLAGS_BASE := $(ARCH_FLAGS) -fuse-ld=lld -nostdlib -T link.ld \
+LDFLAGS_BASE := -fuse-ld=lld -nostdlib -T link.ld \
                 -Wl,--gc-sections
 
 SHIM_HDRS := include/cstddef include/cmath include/cstdint include/algorithm
 
-KERNELS := residual_add matmul rms_norm tanh_gelu_mul flashattention int8_matmul
+KERNELS := residual_add matmul rms_norm tanh_gelu_mul flashattention int8_matmul \
+           bf16_residual_add bf16_matmul bf16_rms_norm bf16_tanh_gelu_mul \
+           bf16_flashattention
 
-KERNEL_SRC_residual_add   := rvv_residual_add.cc
-KERNEL_SRC_matmul         := rvv_matmul.cc
-KERNEL_SRC_rms_norm       := rvv_rms_norm.cc
-KERNEL_SRC_tanh_gelu_mul  := rvv_tanh_gelu_mul.cc
-KERNEL_SRC_flashattention := rvv_flashattention_kernel.cc
-KERNEL_SRC_int8_matmul    := rvv_int8_matmul.cc
+KERNEL_SRC_residual_add        := rvv_residual_add.cc
+KERNEL_SRC_matmul              := rvv_matmul.cc
+KERNEL_SRC_rms_norm            := rvv_rms_norm.cc
+KERNEL_SRC_tanh_gelu_mul       := rvv_tanh_gelu_mul.cc
+KERNEL_SRC_flashattention      := rvv_flashattention_kernel.cc
+KERNEL_SRC_int8_matmul         := rvv_int8_matmul.cc
+KERNEL_SRC_bf16_residual_add   := rvv_residual_add.cc
+KERNEL_SRC_bf16_matmul         := rvv_bf16_matmul.cc
+KERNEL_SRC_bf16_rms_norm       := rvv_rms_norm.cc
+KERNEL_SRC_bf16_tanh_gelu_mul  := rvv_tanh_gelu_mul.cc
+KERNEL_SRC_bf16_flashattention := rvv_flashattention_kernel.cc
+
+KERNEL_ARCH_FLAGS_rvv_bf16_matmul := $(BF16_WMA_ARCH_FLAGS)
+ARCH_FLAGS_bf16_matmul            := $(BF16_WMA_ARCH_FLAGS)
 
 ELFS := $(addprefix $(BUILD_DIR)/test_,$(addsuffix .elf,$(KERNELS)))
 BINS := $(addprefix $(BUILD_DIR)/test_,$(addsuffix .bin,$(KERNELS)))
 
 .DELETE_ON_ERROR:
+.SECONDARY:
 
 .PHONY: all build-sim check-sim test test-all clean \
         $(addprefix test-,$(KERNELS)) \
@@ -88,20 +106,22 @@ $(BUILD_DIR):
 	mkdir -p $(BUILD_DIR)
 
 $(BUILD_DIR)/start.o: start.S | $(BUILD_DIR)
-	$(CXX) $(ASFLAGS) -c $< -o $@
+	$(CXX) $(ARCH_FLAGS) $(ASFLAGS) -c $< -o $@
 
 $(BUILD_DIR)/trap.o: trap.S | $(BUILD_DIR)
-	$(CXX) $(ASFLAGS) -c $< -o $@
+	$(CXX) $(ARCH_FLAGS) $(ASFLAGS) -c $< -o $@
+
+# Source-keyed rule so dual-precision kernels compile once under baseline
+# ARCH_FLAGS; per-source overrides apply only to the named kernel TU.
+$(BUILD_DIR)/kernel_%.o: $(KERNEL_DIR)/%.cc $(KERNEL_DIR)/rvv_common_vec.h $(SHIM_HDRS) | $(BUILD_DIR)
+	$(CXX) $(or $(KERNEL_ARCH_FLAGS_$*),$(ARCH_FLAGS)) $(CXXFLAGS) -c $< -o $@
 
 define KERNEL_RULES
-$(BUILD_DIR)/kernel_$(1).o: $(KERNEL_DIR)/$(KERNEL_SRC_$(1)) $(KERNEL_DIR)/rvv_common_vec.h $(SHIM_HDRS) | $(BUILD_DIR)
-	$(CXX) $(CXXFLAGS) -c $$< -o $$@
-
 $(BUILD_DIR)/test_$(1).o: test_$(1).cc harness.h $(SHIM_HDRS) | $(BUILD_DIR)
-	$(CXX) $(TEST_CXXFLAGS) -c $$< -o $$@
+	$(CXX) $(ARCH_FLAGS) $(TEST_CXXFLAGS) -c $$< -o $$@
 
-$(BUILD_DIR)/test_$(1).elf: $(BUILD_DIR)/start.o $(BUILD_DIR)/trap.o $(BUILD_DIR)/kernel_$(1).o $(BUILD_DIR)/test_$(1).o link.ld
-	$(CXX) $(LDFLAGS_BASE) -Wl,-Map=$(BUILD_DIR)/test_$(1).map $$(filter %.o,$$^) -o $$@
+$(BUILD_DIR)/test_$(1).elf: $(BUILD_DIR)/start.o $(BUILD_DIR)/trap.o $(BUILD_DIR)/kernel_$(basename $(KERNEL_SRC_$(1))).o $(BUILD_DIR)/test_$(1).o link.ld
+	$(CXX) $(or $(ARCH_FLAGS_$(1)),$(ARCH_FLAGS)) $(LDFLAGS_BASE) -Wl,-Map=$(BUILD_DIR)/test_$(1).map $$(filter %.o,$$^) -o $$@
 
 $(BUILD_DIR)/test_$(1).bin: $(BUILD_DIR)/test_$(1).elf
 	$(OBJCOPY) -O binary $$< $$@
