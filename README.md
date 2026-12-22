@@ -45,6 +45,7 @@ corresponding test READMEs:
 
 * [Cocotb Tests (RTL & Netlist simulation)](tests/cocotb/README.md)
 * [UVM Testbench (Co-simulation)](tests/uvm/README.md)
+* [CHERIoT Bare-Metal Kernels & Simulator (Secure Coral)](tests/cheriot/README.md)
 
 ## Quick Start
 
