@@ -42,6 +42,15 @@ ARCH_FLAGS := $(TARGET_ABI_FLAGS) \
 BF16_WMA_ARCH_FLAGS := $(TARGET_ABI_FLAGS) \
                        -march=rv32emfc_zve32f_zfbfmin_zvfbfmin_zvfbfwma_zicsr_xcheriot
 
+# Only ZVT helper/kernel TUs enable Zvt extensions so existing ELFs and
+# test_*.o keep baseline .riscv.attributes.
+ZVT_BASE_ARCH_FLAGS := $(TARGET_ABI_FLAGS) \
+                       -march=rv32emfc_zve32f_zvfbfmin_zicsr_xcheriot_zvtbase
+ZVT_INT8_ARCH_FLAGS := $(TARGET_ABI_FLAGS) \
+                       -march=rv32emfc_zve32f_zvfbfmin_zicsr_xcheriot_zvtbase_zvti8i32mm
+ZVT_FP32_ARCH_FLAGS := $(TARGET_ABI_FLAGS) \
+                       -march=rv32emfc_zve32f_zvfbfmin_zicsr_xcheriot_zvtbase_zvtf32f32mm
+
 COMMON_FLAGS := -O2 -ffreestanding -fno-math-errno \
                 -ffunction-sections -fdata-sections \
                 -Wall -Wextra -Werror
@@ -63,7 +72,7 @@ SHIM_HDRS := include/cstddef include/cmath include/cstdint include/algorithm
 
 KERNELS := residual_add matmul rms_norm tanh_gelu_mul flashattention int8_matmul \
            bf16_residual_add bf16_matmul bf16_rms_norm bf16_tanh_gelu_mul \
-           bf16_flashattention
+           bf16_flashattention zvt_gemm_int8 zvt_gemm_fp32
 
 KERNEL_SRC_residual_add        := rvv_residual_add.cc
 KERNEL_SRC_matmul              := rvv_matmul.cc
@@ -76,9 +85,17 @@ KERNEL_SRC_bf16_matmul         := rvv_bf16_matmul.cc
 KERNEL_SRC_bf16_rms_norm       := rvv_rms_norm.cc
 KERNEL_SRC_bf16_tanh_gelu_mul  := rvv_tanh_gelu_mul.cc
 KERNEL_SRC_bf16_flashattention := rvv_flashattention_kernel.cc
+KERNEL_SRC_zvt_gemm_int8       := zvt_gemm_int8.cc
+KERNEL_SRC_zvt_gemm_fp32       := zvt_gemm_fp32.cc
 
 KERNEL_ARCH_FLAGS_rvv_bf16_matmul := $(BF16_WMA_ARCH_FLAGS)
 ARCH_FLAGS_bf16_matmul            := $(BF16_WMA_ARCH_FLAGS)
+ARCH_FLAGS_zvt_gemm_int8          := $(ZVT_INT8_ARCH_FLAGS)
+ARCH_FLAGS_zvt_gemm_fp32          := $(ZVT_FP32_ARCH_FLAGS)
+EXTRA_OBJS_zvt_gemm_int8          := $(BUILD_DIR)/zvt_base_helpers.o
+EXTRA_OBJS_zvt_gemm_fp32          := $(BUILD_DIR)/zvt_base_helpers.o
+EXTRA_DEPS_zvt_gemm_int8          := zvt_common.h
+EXTRA_DEPS_zvt_gemm_fp32          := zvt_common.h
 
 ELFS := $(addprefix $(BUILD_DIR)/test_,$(addsuffix .elf,$(KERNELS)))
 BINS := $(addprefix $(BUILD_DIR)/test_,$(addsuffix .bin,$(KERNELS)))
@@ -111,16 +128,26 @@ $(BUILD_DIR)/start.o: start.S | $(BUILD_DIR)
 $(BUILD_DIR)/trap.o: trap.S | $(BUILD_DIR)
 	$(CXX) $(ARCH_FLAGS) $(ASFLAGS) -c $< -o $@
 
+# Local CHERIoT ZVT helper and kernel TUs (compiled with Zvt sub-extensions).
+$(BUILD_DIR)/zvt_base_helpers.o: zvt_base_helpers.cc zvt_common.h harness.h $(SHIM_HDRS) | $(BUILD_DIR)
+	$(CXX) $(ZVT_BASE_ARCH_FLAGS) $(CXXFLAGS) -c $< -o $@
+
+$(BUILD_DIR)/kernel_zvt_gemm_int8.o: zvt_gemm_int8.cc zvt_common.h harness.h $(SHIM_HDRS) | $(BUILD_DIR)
+	$(CXX) $(ZVT_INT8_ARCH_FLAGS) $(CXXFLAGS) -c $< -o $@
+
+$(BUILD_DIR)/kernel_zvt_gemm_fp32.o: zvt_gemm_fp32.cc zvt_common.h harness.h $(SHIM_HDRS) | $(BUILD_DIR)
+	$(CXX) $(ZVT_FP32_ARCH_FLAGS) $(CXXFLAGS) -c $< -o $@
+
 # Source-keyed rule so dual-precision kernels compile once under baseline
 # ARCH_FLAGS; per-source overrides apply only to the named kernel TU.
 $(BUILD_DIR)/kernel_%.o: $(KERNEL_DIR)/%.cc $(KERNEL_DIR)/rvv_common_vec.h $(SHIM_HDRS) | $(BUILD_DIR)
 	$(CXX) $(or $(KERNEL_ARCH_FLAGS_$*),$(ARCH_FLAGS)) $(CXXFLAGS) -c $< -o $@
 
 define KERNEL_RULES
-$(BUILD_DIR)/test_$(1).o: test_$(1).cc harness.h $(SHIM_HDRS) | $(BUILD_DIR)
+$(BUILD_DIR)/test_$(1).o: test_$(1).cc harness.h $(EXTRA_DEPS_$(1)) $(SHIM_HDRS) | $(BUILD_DIR)
 	$(CXX) $(ARCH_FLAGS) $(TEST_CXXFLAGS) -c $$< -o $$@
 
-$(BUILD_DIR)/test_$(1).elf: $(BUILD_DIR)/start.o $(BUILD_DIR)/trap.o $(BUILD_DIR)/kernel_$(basename $(KERNEL_SRC_$(1))).o $(BUILD_DIR)/test_$(1).o link.ld
+$(BUILD_DIR)/test_$(1).elf: $(BUILD_DIR)/start.o $(BUILD_DIR)/trap.o $(BUILD_DIR)/kernel_$(basename $(KERNEL_SRC_$(1))).o $(EXTRA_OBJS_$(1)) $(BUILD_DIR)/test_$(1).o link.ld
 	$(CXX) $(or $(ARCH_FLAGS_$(1)),$(ARCH_FLAGS)) $(LDFLAGS_BASE) -Wl,-Map=$(BUILD_DIR)/test_$(1).map $$(filter %.o,$$^) -o $$@
 
 $(BUILD_DIR)/test_$(1).bin: $(BUILD_DIR)/test_$(1).elf

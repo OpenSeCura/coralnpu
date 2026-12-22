@@ -30,7 +30,7 @@
 OUTPUT_ARCH(riscv)
 ENTRY(_start)
 
-PROVIDE(_stack_size = 16K);
+PROVIDE(_stack_size = 32K);
 
 MEMORY {
   RAM (rwx) : ORIGIN = 0x80000000, LENGTH = 256K

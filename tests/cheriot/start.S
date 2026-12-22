@@ -87,8 +87,9 @@ _start:
   csetaddr ca1, ca1, t0
   cspecialw mtcc, ca1
 
-  /* Enable FP (mstatus.FS) and Vector (mstatus.VS) while preserving MPP. */
-  li t0, 0x6600
+  /* Enable FP (mstatus.FS), Vector (mstatus.VS), and Matrix (mstatus.MS =
+   * Initial, WARL-0 safe on non-ZVT cores) while preserving MPP. */
+  li t0, 0x20006600
   csrs mstatus, t0
 
   /* Call C++ main(). */
