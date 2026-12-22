@@ -1,0 +1,3870 @@
+diff --git a/mpact/sim/generic/BUILD b/mpact/sim/generic/BUILD
+index dc18fdd..a0b980a 100644
+--- a/mpact/sim/generic/BUILD
++++ b/mpact/sim/generic/BUILD
+@@ -266,6 +266,28 @@ cc_library(
+     ],
+ )
+ 
++cc_library(
++    name = "fp_helpers",
++    srcs = ["fp_helpers.cc"] + select({
++        "@platforms//cpu:aarch64": ["fp_host_env_arm.cc"],
++        "@platforms//cpu:x86_64": ["fp_host_env_x86.cc"],
++        "//conditions:default": ["fp_host_env_portable.cc"],
++    }),
++    hdrs = [
++        "fp_helpers.h",
++        "fp_host_env.h",
++    ],
++    copts = ["-ffp-model=strict"],
++    deps = [
++        ":type_helpers",
++        "@abseil-cpp//absl/base",
++        "@abseil-cpp//absl/base:core_headers",
++        "@abseil-cpp//absl/numeric:bits",
++        "@abseil-cpp//absl/numeric:int128",
++        "@abseil-cpp//absl/types:span",
++    ],
++)
++
+ cc_library(
+     name = "action_points",
+     srcs = [
+diff --git a/mpact/sim/generic/fp_helpers.cc b/mpact/sim/generic/fp_helpers.cc
+new file mode 100644
+index 0000000..2c55ecd
+--- /dev/null
++++ b/mpact/sim/generic/fp_helpers.cc
+@@ -0,0 +1,1711 @@
++// Copyright 2026 Google LLC
++//
++// Licensed under the Apache License, Version 2.0 (the "License");
++// you may not use this file except in compliance with the License.
++// You may obtain a copy of the License at
++//
++//     https://www.apache.org/licenses/LICENSE-2.0
++//
++// Unless required by applicable law or agreed to in writing, software
++// distributed under the License is distributed on an "AS IS" BASIS,
++// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++// See the License for the specific language governing permissions and
++// limitations under the License.
++
++#include "mpact/sim/generic/fp_helpers.h"
++
++#include <algorithm>
++#include <cmath>
++#include <cstddef>
++#include <cstdint>
++#include <limits>
++#include <type_traits>
++#include <utility>
++
++#include "absl/base/casts.h"
++#include "absl/base/optimization.h"
++#include "absl/numeric/bits.h"
++#include "absl/numeric/int128.h"
++#include "absl/types/span.h"
++#include "mpact/sim/generic/fp_host_env.h"
++#include "mpact/sim/generic/type_helpers.h"
++
++namespace mpact {
++namespace sim {
++namespace generic {
++namespace {
++
++// Compilation invariant: this translation unit must be compiled with
++// `-ffp-model=strict`. It executes host floating-point arithmetic inside
++// `ScopedHostFpuNearEven` (hardware round-to-nearest-even, traps masked,
++// denormals preserved) and uses `#pragma STDC FENV_ACCESS ON` with explicit
++// parenthesization and Error-Free Transformation sequences to preserve exact
++// IEEE-754 rounding and after-rounding tininess across architectures.
++
++// Number of bits per byte (defined locally because `type_helpers.h` does not
++// export it).
++constexpr int kBitsPerByte = 8;
++
++// Canonical quiet NaNs per IEEE-754 storage format.
++constexpr uint16_t kCanonF16 = FPTypeInfo<HalfFP>::kCanonicalNaN;
++constexpr uint16_t kCanonBf16 = FPTypeInfo<Bfloat16>::kCanonicalNaN;
++constexpr uint32_t kCanonF32 = FPTypeInfo<float>::kCanonicalNaN;
++constexpr uint64_t kCanonF64 = FPTypeInfo<double>::kCanonicalNaN;
++
++// Positive-infinity bit encodings per storage format.
++constexpr uint16_t kInfF16 = FPTypeInfo<HalfFP>::kPosInf;
++constexpr uint16_t kInfBf16 = FPTypeInfo<Bfloat16>::kPosInf;
++constexpr uint32_t kInfF32 = FPTypeInfo<float>::kPosInf;
++constexpr uint64_t kInfF64 = FPTypeInfo<double>::kPosInf;
++
++// IEEE binary64 field widths, shifts, masks, and special encodings.
++constexpr int kF64Bits = FPTypeInfo<double>::kBitSize;
++constexpr int kF64ExpBits = FPTypeInfo<double>::kExpSize;
++constexpr int kF64SigBits = FPTypeInfo<double>::kSigSize;
++constexpr int kF64SigPrecision = kF64SigBits + 1;
++// 54-bit width (53-bit significand + rounding/sticky guard bit).
++constexpr int kF64StickyWidth = kF64SigPrecision + 1;
++constexpr int kF64Bias = FPTypeInfo<double>::kExpBias;
++constexpr int kF64MinNormalExp = 1 - kF64Bias;
++constexpr int kF64SignShift = kF64Bits - 1;
++constexpr int kF64MaxShift = kF64SignShift;
++constexpr uint64_t kF64AbsMask = FPTypeInfo<double>::kInfMask;
++constexpr uint64_t kF64SignMask = uint64_t{1} << kF64SignShift;
++constexpr uint64_t kF64FracMask = FPTypeInfo<double>::kSigMask;
++constexpr uint64_t kF64InfExp = (uint64_t{1} << kF64ExpBits) - uint64_t{1};
++// Quieting bit: 1 indicates a quiet NaN, 0 indicates a signaling NaN.
++constexpr uint64_t kF64SnanBit = uint64_t{1} << (kF64SigBits - 1);
++constexpr uint64_t kF64MaxFinite = kInfF64 - uint64_t{1};
++
++// Defines bit masks, field shifts, and raw-bit predicates for an IEEE-754
++// floating-point format represented in `UInt`.
++template <typename UInt, int kExpBitsVal, int kSigBitsVal, int kBiasVal,
++          UInt kCanonVal, UInt kInfVal>
++struct NarrowFormatTraits {
++  using UIntType = UInt;
++  static constexpr int kExpBits = kExpBitsVal;
++  static constexpr int kSigBits = kSigBitsVal;
++  static constexpr int kBias = kBiasVal;
++  static constexpr UIntType kCanon = kCanonVal;
++  static constexpr UIntType kInf = kInfVal;
++  static constexpr int kSignShift = kExpBits + kSigBits;
++  static constexpr UIntType kSignMask = UIntType{1} << kSignShift;
++  static constexpr UIntType kAbsMask = kSignMask - UIntType{1};
++  static constexpr UIntType kExpMaskRaw =
++      (UIntType{1} << kExpBits) - UIntType{1};
++  static constexpr UIntType kSigMaskRaw =
++      (UIntType{1} << kSigBits) - UIntType{1};
++  static constexpr UIntType kQuietBit = UIntType{1} << (kSigBits - 1);
++
++  static bool IsNan(UIntType u) { return (u & kAbsMask) > kInf; }
++  static bool IsSnan(UIntType u) { return IsNan(u) && ((u & kQuietBit) == 0); }
++  static bool IsInf(UIntType u) { return (u & kAbsMask) == kInf; }
++  static bool IsZero(UIntType u) { return (u & kAbsMask) == 0; }
++};
++
++using F16Traits =
++    NarrowFormatTraits<uint16_t, FPTypeInfo<HalfFP>::kExpSize,
++                       FPTypeInfo<HalfFP>::kSigSize,
++                       FPTypeInfo<HalfFP>::kExpBias, kCanonF16, kInfF16>;
++using Bf16Traits =
++    NarrowFormatTraits<uint16_t, FPTypeInfo<Bfloat16>::kExpSize,
++                       FPTypeInfo<Bfloat16>::kSigSize,
++                       FPTypeInfo<Bfloat16>::kExpBias, kCanonBf16, kInfBf16>;
++using F32Traits =
++    NarrowFormatTraits<uint32_t, FPTypeInfo<float>::kExpSize,
++                       FPTypeInfo<float>::kSigSize, FPTypeInfo<float>::kExpBias,
++                       kCanonF32, kInfF32>;
++
++// Raw-bit IEEE binary64 predicates.
++bool IsNan64(uint64_t u) { return (u & kF64AbsMask) > kInfF64; }
++bool IsSnan64(uint64_t u) { return IsNan64(u) && ((u & kF64SnanBit) == 0); }
++bool IsInf64(uint64_t u) { return (u & kF64AbsMask) == kInfF64; }
++bool IsZero64(uint64_t u) { return (u & kF64AbsMask) == 0; }
++
++// Magnitude of discarded rounding bits relative to half a ULP.
++enum class FractionRelation { kExact, kBelowHalf, kExactHalf, kAboveHalf };
++
++// Classifies `round_bit` and `sticky_bit` relative to half a ULP.
++FractionRelation ClassifyRoundSticky(bool round_bit, bool sticky_bit) {
++  if (round_bit) {
++    return sticky_bit ? FractionRelation::kAboveHalf
++                      : FractionRelation::kExactHalf;
++  }
++  return sticky_bit ? FractionRelation::kBelowHalf : FractionRelation::kExact;
++}
++
++// Classifies the low `shift` discarded bits of `bits` relative to half a ULP.
++FractionRelation ClassifyFraction(uint64_t bits, int shift) {
++  // NOMUTANTS -- Defensive shift-width bounds check for arbitrary callers:
++  // `PackFromDoubleImpl` passes `sig53 < 2^53` with `shift` clamped to
++  // `[29, 63]`. Within `[29, 63]`, `shift >= 1` always holds and
++  // `(bits >> (shift - 1))` is already 0 for all `shift >= 54`, so mutating
++  // this guard cannot change any reachable output while still preventing
++  // shift UB if `ClassifyFraction` is reused with `shift == 0` or
++  // `shift >= 65`.
++  const bool round_bit = (shift >= 1 && shift <= kF64SigBits + 1) &&
++                         (((bits >> (shift - 1)) & uint64_t{1}) != 0);
++  // NOMUTANTS -- Defensive shift-width bounds check for `(1ULL << (shift - 1))`
++  // UB when `shift < 2` or `shift >= 65`: `PackFromDoubleImpl` passes
++  // `bits < 2^53` and `29 <= shift <= 63`. For `55 <= shift <= 63`,
++  // `(1ULL << (shift - 1)) - 1` sets bits [0..53+], masking all 53 bits of
++  // `sig53` identically to `~0ULL`.
++  const uint64_t sticky_mask =
++      (shift >= 2 && shift <= kF64SigBits + 2)
++          ? ((uint64_t{1} << (shift - 1)) - uint64_t{1})
++          : ((shift > kF64SigBits + 2) ? ~uint64_t{0} : uint64_t{0});
++  const bool sticky_bit = (bits & sticky_mask) != 0;
++  return ClassifyRoundSticky(round_bit, sticky_bit);
++}
++
++// Classifies an unsigned remainder `rem` relative to `half` a ULP.
++FractionRelation ClassifyRemainder(uint64_t rem, uint64_t half) {
++  if (rem == 0) return FractionRelation::kExact;
++  if (rem < half) return FractionRelation::kBelowHalf;
++  return (rem == half) ? FractionRelation::kExactHalf
++                       : FractionRelation::kAboveHalf;
++}
++
++// Returns true when rounding `truncated_sig` with remainder `fraction` and sign
++// `is_negative` under `rm` requires incrementing by 1 ULP. Returns false for
++// `kRoundToOdd` (callers handle round-to-odd directly during packing).
++bool ShouldIncrement(uint64_t truncated_sig, FractionRelation fraction,
++                     bool is_negative, IeeeRoundingMode rm) {
++  const bool lsb_odd = (truncated_sig & uint64_t{1}) != 0;
++  const bool inexact = fraction != FractionRelation::kExact;
++  switch (rm) {
++    case IeeeRoundingMode::kRoundToNearestEven:
++      return fraction == FractionRelation::kAboveHalf ||
++             (fraction == FractionRelation::kExactHalf && lsb_odd);
++    case IeeeRoundingMode::kRoundTowardsZero:
++      return false;
++    case IeeeRoundingMode::kRoundDown:
++      return is_negative && inexact;
++    case IeeeRoundingMode::kRoundUp:
++      return !is_negative && inexact;
++    case IeeeRoundingMode::kRoundToNearestTiesToMax:
++      return fraction == FractionRelation::kAboveHalf ||
++             fraction == FractionRelation::kExactHalf;
++    case IeeeRoundingMode::kRoundToOdd:
++      return false;
++  }
++  return false;
++}
++
++// Converts finite (non-Inf, non-NaN) narrow IEEE bit pattern `u` encoded per
++// `Traits` (`F16Traits`, `Bf16Traits`, or `F32Traits`) to exact binary64 bits.
++template <typename Traits>
++uint64_t FiniteBitsToF64Bits(typename Traits::UIntType u) {
++  using UInt = typename Traits::UIntType;
++  constexpr UInt kExpMask = (UInt{1} << Traits::kExpBits) - UInt{1};
++  constexpr UInt kSigMask = (UInt{1} << Traits::kSigBits) - UInt{1};
++  const uint64_t sign = static_cast<uint64_t>(u >> Traits::kSignShift)
++                        << kF64SignShift;
++  uint32_t exp = static_cast<uint32_t>((u >> Traits::kSigBits) & kExpMask);
++  uint32_t sig = static_cast<uint32_t>(u & kSigMask);
++  if (exp == 0) {
++    if (sig == 0) return sign;
++    const int shift =
++        (Traits::kSigBits + 1) - static_cast<int>(absl::bit_width(sig));
++    sig = (sig << shift) & static_cast<uint32_t>(kSigMask);
++    exp = static_cast<uint32_t>(kF64Bias - (Traits::kBias - 1) - shift);
++  } else {
++    exp += kF64Bias - Traits::kBias;
++  }
++  return sign | (static_cast<uint64_t>(exp) << kF64SigBits) |
++         (static_cast<uint64_t>(sig) << (kF64SigBits - Traits::kSigBits));
++}
++
++// Rounds and packs binary64 bit pattern `db` into target IEEE format `OutT`
++// (width parameters `kSigBits`, `kExpBits`, `kBias`, canonical quiet NaN
++// `kCanonNaN`) under rounding mode `rm` (supporting `kRoundToOdd`).
++template <int kSigBits, int kExpBits, int kBias, uint64_t kCanonNaN,
++          typename OutT>
++FpResult<OutT> PackFromDoubleImpl(uint64_t db, IeeeRoundingMode rm) {
++  static_assert(kSigBits >= Bf16Traits::kSigBits &&
++                kSigBits <= F32Traits::kSigBits);
++  const uint64_t sign = db >> kF64SignShift;
++  const uint64_t mag = db & kF64AbsMask;
++  if (mag == 0) {
++    return {static_cast<OutT>(sign << (kExpBits + kSigBits)), 0u};
++  }
++  const uint64_t exp_raw = mag >> kF64SigBits;
++  if (exp_raw == kF64InfExp) {
++    if ((mag & kF64FracMask) == uint64_t{0}) {
++      const uint64_t inf = ((uint64_t{1} << kExpBits) - uint64_t{1})
++                           << kSigBits;
++      return {static_cast<OutT>((sign << (kExpBits + kSigBits)) | inf), 0u};
++    }
++    const bool is_snan = (mag & kF64SnanBit) == uint64_t{0};
++    return {static_cast<OutT>(kCanonNaN), is_snan ? kIeeeInvalidOp : 0u};
++  }
++
++  const int64_t exp64 = static_cast<int64_t>(exp_raw) - kF64Bias;
++  const uint64_t sig53 = (uint64_t{1} << kF64SigBits) | (mag & kF64FracMask);
++  constexpr int kMinExp = 1 - kBias;
++  constexpr int kMaxExp = kBias;
++  int shift = kF64SigBits - kSigBits;
++  const bool subnormal_pre = (exp64 < kMinExp);
++  if (subnormal_pre) {
++    const int64_t deficit = kMinExp - exp64;
++    shift = (deficit > kSigBits + 2) ? kF64MaxShift
++                                     : (shift + static_cast<int>(deficit));
++  }
++
++  // `shift <= kF64MaxShift` (63 < 64), so shifting `sig53` is always defined.
++  uint64_t sig_target = sig53 >> shift;
++  const FractionRelation fraction = ClassifyFraction(sig53, shift);
++  const bool inexact = fraction != FractionRelation::kExact;
++  uint32_t flags = inexact ? kIeeeInexact : 0u;
++
++  if (rm == IeeeRoundingMode::kRoundToOdd) {
++    if (inexact) sig_target |= uint64_t{1};
++    uint64_t exp_field = 0;
++    if (!subnormal_pre) {
++      exp_field = static_cast<uint64_t>(exp64 + kBias);
++    } else if (sig_target >= (uint64_t{1} << kSigBits)) {
++      exp_field = 1;
++    }
++    if (exp_field > static_cast<uint64_t>(kMaxExp + kBias)) {
++      const uint64_t max_f =
++          (static_cast<uint64_t>(kMaxExp + kBias) << kSigBits) |
++          ((uint64_t{1} << kSigBits) - uint64_t{1});
++      return {static_cast<OutT>((sign << (kExpBits + kSigBits)) | max_f),
++              kIeeeOverflow | kIeeeInexact};
++    }
++    if (exp_field == 0 && inexact) flags |= kIeeeUnderflow;
++    const uint64_t frac =
++        sig_target & ((uint64_t{1} << kSigBits) - uint64_t{1});
++    return {static_cast<OutT>((sign << (kExpBits + kSigBits)) |
++                              (exp_field << kSigBits) | frac),
++            flags};
++  }
++
++  if (ShouldIncrement(sig_target, fraction, sign != 0, rm)) {
++    sig_target += uint64_t{1};
++  }
++
++  uint64_t exp_field = 0;
++  if (!subnormal_pre) {
++    exp_field = static_cast<uint64_t>(exp64 + kBias);
++    if (sig_target >= (uint64_t{2} << kSigBits)) {
++      // Carry from `2^(kSigBits+1) - 1` lands on `2^(kSigBits+1)`, whose low
++      // `kSigBits` fraction bits are already zero.
++      exp_field += 1;
++    }
++  } else if (sig_target >= (uint64_t{1} << kSigBits)) {
++    exp_field = 1;
++    // Reaching `sig_target >= 2^kSigBits` from `subnormal_pre` requires
++    // rounding increment (`inexact == true`) and forces `exp64 == kMinExp - 1`;
++    // re-round in unbounded `kSigBits + 1` precision to test IEEE-754 tininess
++    // after rounding (`magnitude < 2^kMinExp`).
++    constexpr int kUnderflowShift = kF64SigBits - kSigBits;
++    const uint64_t u_sig = sig53 >> kUnderflowShift;
++    const FractionRelation u_fraction =
++        ClassifyFraction(sig53, kUnderflowShift);
++    const bool u_inc = ShouldIncrement(u_sig, u_fraction, sign != 0, rm);
++    if (u_sig + (u_inc ? uint64_t{1} : uint64_t{0}) <
++        (uint64_t{2} << kSigBits)) {
++      flags |= kIeeeUnderflow;
++    }
++  } else if (inexact) {
++    flags |= kIeeeUnderflow;
++  }
++
++  if (exp_field > static_cast<uint64_t>(kMaxExp + kBias)) {
++    const bool max_finite = (rm == IeeeRoundingMode::kRoundTowardsZero) ||
++                            (rm == IeeeRoundingMode::kRoundDown && sign == 0) ||
++                            (rm == IeeeRoundingMode::kRoundUp && sign != 0);
++    if (max_finite) {
++      const uint64_t max_f =
++          (static_cast<uint64_t>(kMaxExp + kBias) << kSigBits) |
++          ((uint64_t{1} << kSigBits) - uint64_t{1});
++      return {static_cast<OutT>((sign << (kExpBits + kSigBits)) | max_f),
++              kIeeeOverflow | kIeeeInexact};
++    }
++    const uint64_t inf = ((uint64_t{1} << kExpBits) - uint64_t{1}) << kSigBits;
++    return {static_cast<OutT>((sign << (kExpBits + kSigBits)) | inf),
++            kIeeeOverflow | kIeeeInexact};
++  }
++
++  const uint64_t frac = sig_target & ((uint64_t{1} << kSigBits) - uint64_t{1});
++  return {static_cast<OutT>((sign << (kExpBits + kSigBits)) |
++                            (exp_field << kSigBits) | frac),
++          flags};
++}
++
++// Holds an exact Error-Free Transformation of `a + b` (`sum + err == a + b`).
++struct TwoSumResult {
++  double sum = 0.0;
++  double err = 0.0;
++};
++
++// Google C++ Style Guide discourages `#pragma` extensions due to uneven
++// compiler support. `#pragma STDC FENV_ACCESS ON` is an ISO C99/C++11+
++// standard pragma scoped strictly within this `-ffp-model=strict` TU so the
++// compiler cannot constant-fold, reassociate (`TwoSum` / subtraction), or
++// hoist host FP operations across `ScopedHostFpuNearEven` rounding changes.
++#pragma STDC FENV_ACCESS ON
++
++// Computes the error-free Knuth TwoSum of `a` and `b` (requires an active
++// `ScopedHostFpuNearEven` scope and non-overflowing magnitude).
++TwoSumResult TwoSum(double a, double b) {
++  const double sum = a + b;
++  const double bb = sum - a;
++  return {sum, (a - (sum - bb)) + (b - bb)};
++}
++
++// Adjusts finite non-zero `hi` toward round-to-odd using exact residual `lo`
++// (`hi + lo`) for double-rounding-free narrowing.
++double CombineToRod(double hi, double lo) {
++  if (lo == 0.0) return hi;
++  uint64_t hb = absl::bit_cast<uint64_t>(hi);
++  if ((hb & uint64_t{1}) == uint64_t{0}) {
++    const bool hi_neg = (hb >> kF64SignShift) != 0;
++    const bool lo_neg = std::signbit(lo);
++    hb += (hi_neg == lo_neg) ? uint64_t{1} : ~uint64_t{0};
++  }
++  return absl::bit_cast<double>(hb);
++}
++
++// Computes correctly rounded `(a + b)` in `OutT` (`kSigBits`, `kExpBits`,
++// `kBias`, canonical NaN `kCanonNaN`) under `rm` via binary64 TwoSum and
++// round-to-odd narrowing.
++template <int kSigBits, int kExpBits, int kBias, uint64_t kCanonNaN,
++          typename OutT>
++FpResult<OutT> NarrowAddTwoSumInDouble(double a, double b,
++                                       IeeeRoundingMode rm) {
++  const TwoSumResult sum = TwoSum(a, b);
++  if (sum.sum == 0.0) {
++    const OutT zsign =
++        (rm == IeeeRoundingMode::kRoundDown)
++            ? static_cast<OutT>(uint64_t{1} << (kExpBits + kSigBits))
++            : OutT{0};
++    return {zsign, 0u};
++  }
++  return PackFromDoubleImpl<kSigBits, kExpBits, kBias, kCanonNaN, OutT>(
++      absl::bit_cast<uint64_t>(CombineToRod(sum.sum, sum.err)), rm);
++}
++
++// Adds narrow IEEE values `lhs` and `rhs` encoded per `Traits` under `rm`.
++template <typename Traits>
++FpResult<typename Traits::UIntType> NarrowAddCore(typename Traits::UIntType lhs,
++                                                  typename Traits::UIntType rhs,
++                                                  IeeeRoundingMode rm) {
++  using UInt = typename Traits::UIntType;
++  if (Traits::IsNan(lhs) || Traits::IsNan(rhs)) {
++    return {Traits::kCanon,
++            (Traits::IsSnan(lhs) || Traits::IsSnan(rhs)) ? kIeeeInvalidOp : 0u};
++  }
++  if (Traits::IsInf(lhs) || Traits::IsInf(rhs)) {
++    if (Traits::IsInf(lhs) && Traits::IsInf(rhs) &&
++        ((lhs ^ rhs) >> Traits::kSignShift) != 0) {
++      return {Traits::kCanon, kIeeeInvalidOp};
++    }
++    return {Traits::IsInf(lhs) ? lhs : rhs, 0u};
++  }
++  if (Traits::IsZero(lhs) && Traits::IsZero(rhs)) {
++    const UInt zsign =
++        ((lhs ^ rhs) >> Traits::kSignShift) == 0
++            ? static_cast<UInt>(lhs & Traits::kSignMask)
++            : (rm == IeeeRoundingMode::kRoundDown ? Traits::kSignMask
++                                                  : UInt{0});
++    return {zsign, 0u};
++  }
++  const double a = absl::bit_cast<double>(FiniteBitsToF64Bits<Traits>(lhs));
++  const double b = absl::bit_cast<double>(FiniteBitsToF64Bits<Traits>(rhs));
++  return NarrowAddTwoSumInDouble<Traits::kSigBits, Traits::kExpBits,
++                                 Traits::kBias, Traits::kCanon, UInt>(a, b, rm);
++}
++
++// Multiplies narrow IEEE values `lhs` and `rhs` encoded per `Traits` under
++// `rm`.
++template <typename Traits>
++FpResult<typename Traits::UIntType> NarrowMulCore(typename Traits::UIntType lhs,
++                                                  typename Traits::UIntType rhs,
++                                                  IeeeRoundingMode rm) {
++  using UInt = typename Traits::UIntType;
++  if ((Traits::IsInf(lhs) && Traits::IsZero(rhs)) ||
++      (Traits::IsZero(lhs) && Traits::IsInf(rhs))) {
++    return {Traits::kCanon, kIeeeInvalidOp};
++  }
++  if (Traits::IsNan(lhs) || Traits::IsNan(rhs)) {
++    return {Traits::kCanon,
++            (Traits::IsSnan(lhs) || Traits::IsSnan(rhs)) ? kIeeeInvalidOp : 0u};
++  }
++  const UInt out_sign = static_cast<UInt>((lhs ^ rhs) & Traits::kSignMask);
++  if (Traits::IsInf(lhs) || Traits::IsInf(rhs)) {
++    return {static_cast<UInt>(out_sign | Traits::kInf), 0u};
++  }
++  if (Traits::IsZero(lhs) || Traits::IsZero(rhs)) {
++    return {out_sign, 0u};
++  }
++  const double a = absl::bit_cast<double>(FiniteBitsToF64Bits<Traits>(lhs));
++  const double b = absl::bit_cast<double>(FiniteBitsToF64Bits<Traits>(rhs));
++  return PackFromDoubleImpl<Traits::kSigBits, Traits::kExpBits, Traits::kBias,
++                            Traits::kCanon, UInt>(
++      absl::bit_cast<uint64_t>(a * b), rm);
++}
++
++// Divides narrow IEEE `lhs` by `rhs` encoded per `Traits` under `rm`.
++template <typename Traits>
++FpResult<typename Traits::UIntType> NarrowDivCore(typename Traits::UIntType lhs,
++                                                  typename Traits::UIntType rhs,
++                                                  IeeeRoundingMode rm) {
++  using UInt = typename Traits::UIntType;
++  if (Traits::IsNan(lhs) || Traits::IsNan(rhs)) {
++    return {Traits::kCanon,
++            (Traits::IsSnan(lhs) || Traits::IsSnan(rhs)) ? kIeeeInvalidOp : 0u};
++  }
++  if ((Traits::IsInf(lhs) && Traits::IsInf(rhs)) ||
++      (Traits::IsZero(lhs) && Traits::IsZero(rhs))) {
++    return {Traits::kCanon, kIeeeInvalidOp};
++  }
++  const UInt out_sign = static_cast<UInt>((lhs ^ rhs) & Traits::kSignMask);
++  if (Traits::IsInf(lhs)) {
++    return {static_cast<UInt>(out_sign | Traits::kInf), 0u};
++  }
++  if (Traits::IsZero(rhs)) {
++    return {static_cast<UInt>(out_sign | Traits::kInf), kIeeeDivByZero};
++  }
++  if (Traits::IsZero(lhs) || Traits::IsInf(rhs)) {
++    return {out_sign, 0u};
++  }
++  const double a = absl::bit_cast<double>(FiniteBitsToF64Bits<Traits>(lhs));
++  const double b = absl::bit_cast<double>(FiniteBitsToF64Bits<Traits>(rhs));
++  // Host binary64 division (<=24-bit inputs in 53-bit precision) stays well
++  // outside double-rounding bounds per Boldo-Melquiond (`53 >= 2*24 + 2`).
++  return PackFromDoubleImpl<Traits::kSigBits, Traits::kExpBits, Traits::kBias,
++                            Traits::kCanon, UInt>(
++      absl::bit_cast<uint64_t>(a / b), rm);
++}
++
++// Computes square root of narrow IEEE `value` encoded per `Traits` under `rm`.
++template <typename Traits>
++FpResult<typename Traits::UIntType> NarrowSqrtCore(
++    typename Traits::UIntType value, IeeeRoundingMode rm) {
++  using UInt = typename Traits::UIntType;
++  if (Traits::IsNan(value)) {
++    return {Traits::kCanon, Traits::IsSnan(value) ? kIeeeInvalidOp : 0u};
++  }
++  if (Traits::IsZero(value)) return {value, 0u};
++  if ((value & Traits::kSignMask) != 0) return {Traits::kCanon, kIeeeInvalidOp};
++  if (Traits::IsInf(value)) return {value, 0u};
++  const double a = absl::bit_cast<double>(FiniteBitsToF64Bits<Traits>(value));
++  // Host binary64 sqrt (<=24-bit input in 53-bit precision) avoids double
++  // rounding per Boldo-Melquiond (`53 >= 2*24 + 2`).
++  return PackFromDoubleImpl<Traits::kSigBits, Traits::kExpBits, Traits::kBias,
++                            Traits::kCanon, UInt>(
++      absl::bit_cast<uint64_t>(HwSqrt(a)), rm);
++}
++
++// Computes fused `(lhs * rhs) + addend` encoded per `Traits` under `rm`.
++template <typename Traits>
++FpResult<typename Traits::UIntType> NarrowMulAddCore(
++    typename Traits::UIntType lhs, typename Traits::UIntType rhs,
++    typename Traits::UIntType addend, IeeeRoundingMode rm) {
++  using UInt = typename Traits::UIntType;
++  if ((Traits::IsInf(lhs) && Traits::IsZero(rhs)) ||
++      (Traits::IsZero(lhs) && Traits::IsInf(rhs))) {
++    return {Traits::kCanon, kIeeeInvalidOp};
++  }
++  if (Traits::IsNan(lhs) || Traits::IsNan(rhs) || Traits::IsNan(addend)) {
++    const uint32_t flags =
++        (Traits::IsSnan(lhs) || Traits::IsSnan(rhs) || Traits::IsSnan(addend))
++            ? kIeeeInvalidOp
++            : 0u;
++    return {Traits::kCanon, flags};
++  }
++  if (Traits::IsInf(lhs) || Traits::IsInf(rhs) || Traits::IsInf(addend)) {
++    const UInt psign = static_cast<UInt>((lhs ^ rhs) & Traits::kSignMask);
++    if ((Traits::IsInf(lhs) || Traits::IsInf(rhs)) && Traits::IsInf(addend) &&
++        psign != (addend & Traits::kSignMask)) {
++      return {Traits::kCanon, kIeeeInvalidOp};
++    }
++    const UInt sign = (Traits::IsInf(lhs) || Traits::IsInf(rhs))
++                          ? psign
++                          : (addend & Traits::kSignMask);
++    return {static_cast<UInt>(sign | Traits::kInf), 0u};
++  }
++  if (Traits::IsZero(lhs) || Traits::IsZero(rhs)) {
++    if (Traits::IsZero(addend)) {
++      const UInt psign = static_cast<UInt>((lhs ^ rhs) & Traits::kSignMask);
++      const UInt zsign =
++          (psign == (addend & Traits::kSignMask))
++              ? psign
++              : (rm == IeeeRoundingMode::kRoundDown ? Traits::kSignMask
++                                                    : UInt{0});
++      return {zsign, 0u};
++    }
++    return {addend, 0u};
++  }
++  const double a = absl::bit_cast<double>(FiniteBitsToF64Bits<Traits>(lhs));
++  const double b = absl::bit_cast<double>(FiniteBitsToF64Bits<Traits>(rhs));
++  const double c = absl::bit_cast<double>(FiniteBitsToF64Bits<Traits>(addend));
++  const TwoSumResult sum = TwoSum(a * b, c);
++  if (sum.sum == 0.0) {
++    return {rm == IeeeRoundingMode::kRoundDown ? Traits::kSignMask : UInt{0},
++            0u};
++  }
++  return PackFromDoubleImpl<Traits::kSigBits, Traits::kExpBits, Traits::kBias,
++                            Traits::kCanon, UInt>(
++      absl::bit_cast<uint64_t>(CombineToRod(sum.sum, sum.err)), rm);
++}
++
++// Steps normal binary64 `hb` by at most 1 ULP in direction `dir` (`-1`, `0`,
++// or `+1`) under `rm`, assuming `hb` lies strictly between `min_normal` and
++// `DBL_MAX` (`is_exact_half` breaks ties under `kRoundToNearestTiesToMax`).
++FpResult<uint64_t> ApplyDirSafeNormalF64(uint64_t hb, int dir,
++                                         bool is_exact_half,
++                                         IeeeRoundingMode rm) {
++  if (dir == 0) return {hb, 0u};
++  const bool sign = (hb >> kF64SignShift) != 0;
++  const bool toward_away = (dir == (sign ? -1 : +1));
++  uint64_t out = hb;
++  switch (rm) {
++    case IeeeRoundingMode::kRoundToNearestEven:
++    case IeeeRoundingMode::kRoundToOdd:
++      break;
++    case IeeeRoundingMode::kRoundTowardsZero:
++      if (!toward_away) out -= uint64_t{1};
++      break;
++    case IeeeRoundingMode::kRoundDown:
++      if (dir < 0) out += (sign ? uint64_t{1} : ~uint64_t{0});
++      break;
++    case IeeeRoundingMode::kRoundUp:
++      if (dir > 0) out += (sign ? ~uint64_t{0} : uint64_t{1});
++      break;
++    case IeeeRoundingMode::kRoundToNearestTiesToMax:
++      // Host EFT ran in RNE, so any exact midpoint `hb` already has LSB == 0.
++      if (is_exact_half && toward_away) {
++        out += uint64_t{1};
++      }
++      break;
++  }
++  // Callers stay far below `DBL_MAX`, so stepping by 1 ULP cannot overflow.
++  return {out, kIeeeInexact};
++}
++
++// Normalized IEEE binary64 mantissa in `[1, 2)` paired with unbiased exponent.
++struct NormF64Result {
++  double mantissa = 0.0;
++  int exponent = 0;
++};
++
++// Normalizes non-zero finite binary64 bit pattern `u` into mantissa in
++// `[1, 2)` and unbiased exponent.
++NormF64Result NormF64(uint64_t u) {
++  const uint64_t sign = u & kF64SignMask;
++  const uint64_t exp = (u >> kF64SigBits) & kF64InfExp;
++  uint64_t sig = u & kF64FracMask;
++  if (exp != 0) {
++    return {absl::bit_cast<double>(
++                sign | (static_cast<uint64_t>(kF64Bias) << kF64SigBits) | sig),
++            static_cast<int>(exp) - kF64Bias};
++  }
++  const int lz = kF64SigPrecision - static_cast<int>(absl::bit_width(sig));
++  sig = (sig << lz) & kF64FracMask;
++  return {absl::bit_cast<double>(
++              sign | (static_cast<uint64_t>(kF64Bias) << kF64SigBits) | sig),
++          kF64MinNormalExp - lz};
++}
++
++// Rounds and packs scaled value `(sign ? -1 : 1) * sig54 * 2^(exp_unb - 53)`
++// with trailing `sticky` bit into binary64 under `rm` (requires `sig54` in
++// `[2^53, 2^54)`).
++FpResult<uint64_t> PackScaled54ToF64(bool sign, int exp_unb, uint64_t sig54,
++                                     bool sticky, IeeeRoundingMode rm) {
++  const uint64_t sbit = sign ? kF64SignMask : uint64_t{0};
++  if (exp_unb > kF64Bias) {
++    const bool mf = (rm == IeeeRoundingMode::kRoundTowardsZero) ||
++                    (rm == IeeeRoundingMode::kRoundDown && !sign) ||
++                    (rm == IeeeRoundingMode::kRoundUp && sign);
++    return {sbit | (mf ? kF64MaxFinite : kInfF64),
++            kIeeeOverflow | kIeeeInexact};
++  }
++  const bool sub_pre = (exp_unb < kF64MinNormalExp);
++  uint64_t sig53 = 0;
++  bool rbit = false;
++  bool sbit_lo = sticky;
++  if (!sub_pre) {
++    sig53 = sig54 >> 1;
++    rbit = (sig54 & uint64_t{1}) != 0;
++  } else {
++    const int total_sh = 1 + (kF64MinNormalExp - exp_unb);
++    if (total_sh >= kF64StickyWidth + 1) {
++      sig53 = 0;
++      rbit = false;
++      sbit_lo = true;
++    } else {
++      // For `total_sh == 54` (`kF64StickyWidth`), `54 < 64` avoids shift UB and
++      // `sig54` in `[2^53, 2^54)` yields `sig53 = 0` and `rbit = true`.
++      sig53 = sig54 >> total_sh;
++      rbit = ((sig54 >> (total_sh - 1)) & uint64_t{1}) != 0;
++      sbit_lo =
++          sticky ||
++          ((sig54 & ((uint64_t{1} << (total_sh - 1)) - uint64_t{1})) != 0);
++    }
++  }
++  const bool inex = rbit || sbit_lo;
++  if (ShouldIncrement(sig53, ClassifyRoundSticky(rbit, sbit_lo), sign, rm)) {
++    sig53 += uint64_t{1};
++  }
++  uint32_t flags = inex ? kIeeeInexact : 0u;
++  if (!sub_pre) {
++    int ef = exp_unb;
++    if (sig53 >= (uint64_t{1} << kF64SigPrecision)) {
++      // Carry from `2^53 - 1` lands on `2^53`, whose 52 fraction bits are zero.
++      ++ef;
++    }
++    if (ef > kF64Bias) {
++      const bool mf = (rm == IeeeRoundingMode::kRoundTowardsZero) ||
++                      (rm == IeeeRoundingMode::kRoundDown && !sign) ||
++                      (rm == IeeeRoundingMode::kRoundUp && sign);
++      return {sbit | (mf ? kF64MaxFinite : kInfF64),
++              kIeeeOverflow | kIeeeInexact};
++    }
++    return {sbit | (static_cast<uint64_t>(ef + kF64Bias) << kF64SigBits) |
++                (sig53 & kF64FracMask),
++            flags};
++  }
++  if (sig53 >= (uint64_t{1} << kF64SigBits)) {
++    // Reaching `sig53 >= 2^52` from `sub_pre` (`total_sh >= 2`) requires
++    // rounding increment (`inex == true`) and forces `exp_unb == -kF64Bias`.
++    const uint64_t usig53 = sig54 >> 1;
++    const bool u_r = (sig54 & uint64_t{1}) != 0;
++    const bool u_inc =
++        ShouldIncrement(usig53, ClassifyRoundSticky(u_r, sticky), sign, rm);
++    if (usig53 + (u_inc ? uint64_t{1} : uint64_t{0}) <
++        (uint64_t{1} << kF64SigPrecision)) {
++      flags |= kIeeeUnderflow;
++    }
++    return {sbit | (uint64_t{1} << kF64SigBits) | (sig53 & kF64FracMask),
++            flags};
++  }
++  if (inex) flags |= kIeeeUnderflow;
++  return {sbit | sig53, flags};
++}
++
++// Scales `(hi + lo) * 2^exp_offset` (`hi` finite non-zero,
++// `|lo| <= 0.5 ULP(hi)`) and packs into binary64 under `rm`.
++FpResult<uint64_t> PackHiLoScaledToF64(double hi, double lo, int exp_offset,
++                                       IeeeRoundingMode rm) {
++  const uint64_t hb = absl::bit_cast<uint64_t>(hi);
++  const bool hsign = (hb >> kF64SignShift) != 0;
++  const int hexp =
++      static_cast<int>((hb >> kF64SigBits) & kF64InfExp) - kF64Bias;
++  const uint64_t frac = hb & kF64FracMask;
++  uint64_t sig54 = ((uint64_t{1} << kF64SigBits) | frac) << 1;
++  bool sticky = false;
++  int final_exp = exp_offset + hexp;
++  if (lo != 0.0) {
++    const bool lneg = std::signbit(lo);
++    const bool same = (hsign == lneg);
++    if (frac == 0 && !same) {
++      --final_exp;
++      sig54 = (uint64_t{1} << kF64StickyWidth) - uint64_t{1};
++      // `sig54` (`0x3fffffffffffff`) already sets `lsb = 1` and `rbit = 1` (and
++      // subnormal `total_sh >= 2` preserves bit 0 in `sbit_lo`), so `sticky`
++      // never changes `PackScaled54ToF64` output under any F64 rounding mode.
++    } else {
++      const uint64_t alo_bits = absl::bit_cast<uint64_t>(lo) & kF64AbsMask;
++      const uint64_t half_ulp_bits =
++          static_cast<uint64_t>(hexp - kF64SigPrecision + kF64Bias)
++          << kF64SigBits;
++      if (alo_bits == half_ulp_bits) {
++        sig54 += same ? uint64_t{1} : ~uint64_t{0};
++      } else {
++        if (!same) sig54 -= uint64_t{1};
++        sticky = true;
++      }
++    }
++  }
++  return PackScaled54ToF64(hsign, final_exp, sig54, sticky, rm);
++}
++
++// Adds IEEE binary64 `lhs` and `rhs` under `rm` (requires active
++// `ScopedHostFpuNearEven`).
++FpResult<uint64_t> F64AddCore(uint64_t lhs, uint64_t rhs, IeeeRoundingMode rm) {
++  if (IsNan64(lhs) || IsNan64(rhs)) {
++    return {kCanonF64, (IsSnan64(lhs) || IsSnan64(rhs)) ? kIeeeInvalidOp : 0u};
++  }
++  if (IsInf64(lhs) || IsInf64(rhs)) {
++    if (IsInf64(lhs) && IsInf64(rhs) && ((lhs ^ rhs) >> kF64SignShift) != 0) {
++      return {kCanonF64, kIeeeInvalidOp};
++    }
++    return {IsInf64(lhs) ? lhs : rhs, 0u};
++  }
++  if (IsZero64(lhs) && IsZero64(rhs)) {
++    const uint64_t zsign =
++        ((lhs ^ rhs) >> kF64SignShift) == 0
++            ? (lhs & kF64SignMask)
++            : (rm == IeeeRoundingMode::kRoundDown ? kF64SignMask : uint64_t{0});
++    return {zsign, 0u};
++  }
++  if (IsZero64(lhs)) return {rhs, 0u};
++  if (IsZero64(rhs)) return {lhs, 0u};
++
++  // NOMUTANTS -- Conservative fast-path exponent gate (`ea` shifted by +/-1
++  // keeps `TwoSum` inputs in `[-901, kF64Bias - 1]`; boundary values agree
++  // bit-for-bit with the overflow guard and `NormF64` slow path).
++  const int ea = static_cast<int>((lhs >> kF64SigBits) & kF64InfExp) - kF64Bias;
++  // NOMUTANTS -- Same conservative fast-path overlap invariant for `rhs`:
++  // +/-1 shifts agree bit-for-bit with the overflow guard and slow path.
++  const int eb = static_cast<int>((rhs >> kF64SigBits) & kF64InfExp) - kF64Bias;
++  constexpr int kFastPathMinExp = -900;
++  // NOMUTANTS -- Upper fast-path cap with 2-exponent headroom; +/-1 shifts
++  // agree bit-for-bit with the overflow guard and `NormF64` slow path.
++  constexpr int kFastPathMaxAddExp = kF64Bias - 2;
++  if (ABSL_PREDICT_TRUE(ea > kFastPathMinExp && eb > kFastPathMinExp &&
++                        ea < kFastPathMaxAddExp && eb < kFastPathMaxAddExp)) {
++    const TwoSumResult sum =
++        TwoSum(absl::bit_cast<double>(lhs), absl::bit_cast<double>(rhs));
++    if (sum.sum == 0.0) {
++      return {rm == IeeeRoundingMode::kRoundDown ? kF64SignMask : uint64_t{0},
++              0u};
++    }
++    if (sum.err == 0.0) return {absl::bit_cast<uint64_t>(sum.sum), 0u};
++    const uint64_t sb = absl::bit_cast<uint64_t>(sum.sum);
++    const int es = static_cast<int>((sb >> kF64SigBits) & kF64InfExp);
++    if (ABSL_PREDICT_FALSE(es == static_cast<int>(kF64InfExp))) {
++      const bool sign = (sb >> kF64SignShift) != 0;
++      const bool mf = (rm == IeeeRoundingMode::kRoundTowardsZero) ||
++                      (rm == IeeeRoundingMode::kRoundDown && !sign) ||
++                      (rm == IeeeRoundingMode::kRoundUp && sign);
++      return {mf ? ((sb & kF64SignMask) | kF64MaxFinite) : sb,
++              kIeeeOverflow | kIeeeInexact};
++    }
++    // By Sterbenz's Lemma, `ea, eb > -900` with `sum.err != 0` guarantees
++    // `|sum.sum| >= 2^-899` (`es >= 124 > kF64SigPrecision`).
++    const int dir = std::signbit(sum.err) ? -1 : +1;
++    const uint64_t half_ulp_bits = static_cast<uint64_t>(es - kF64SigPrecision)
++                                   << kF64SigBits;
++    const bool is_half =
++        (absl::bit_cast<uint64_t>(sum.err) & kF64AbsMask) == half_ulp_bits;
++    return ApplyDirSafeNormalF64(sb, dir, is_half, rm);
++  }
++
++  NormF64Result a_norm = NormF64(lhs);
++  NormF64Result b_norm = NormF64(rhs);
++  if (a_norm.exponent < b_norm.exponent) {
++    std::swap(a_norm, b_norm);
++  }
++  const int diff = a_norm.exponent - b_norm.exponent;
++  constexpr int kMaxStickyAlignDiff = 60;
++  if (diff > kMaxStickyAlignDiff) {
++    return PackHiLoScaledToF64(
++        a_norm.mantissa, std::signbit(b_norm.mantissa) ? -0x1.0p-60 : 0x1.0p-60,
++        a_norm.exponent, rm);
++  }
++  const uint64_t mbb = absl::bit_cast<uint64_t>(b_norm.mantissa);
++  const double mb = absl::bit_cast<double>(
++      (mbb & (kF64SignMask | kF64FracMask)) |
++      (static_cast<uint64_t>(kF64Bias - diff) << kF64SigBits));
++  const TwoSumResult sum = TwoSum(a_norm.mantissa, mb);
++  if (sum.sum == 0.0) {
++    return {rm == IeeeRoundingMode::kRoundDown ? kF64SignMask : uint64_t{0},
++            0u};
++  }
++  return PackHiLoScaledToF64(sum.sum, sum.err, a_norm.exponent, rm);
++}
++
++// Multiplies IEEE binary64 `lhs` and `rhs` under `rm` (requires active
++// `ScopedHostFpuNearEven`).
++FpResult<uint64_t> F64MulCore(uint64_t lhs, uint64_t rhs, IeeeRoundingMode rm) {
++  if ((IsInf64(lhs) && IsZero64(rhs)) || (IsZero64(lhs) && IsInf64(rhs))) {
++    return {kCanonF64, kIeeeInvalidOp};
++  }
++  if (IsNan64(lhs) || IsNan64(rhs)) {
++    return {kCanonF64, (IsSnan64(lhs) || IsSnan64(rhs)) ? kIeeeInvalidOp : 0u};
++  }
++  const uint64_t psign = (lhs ^ rhs) & kF64SignMask;
++  if (IsInf64(lhs) || IsInf64(rhs)) return {psign | kInfF64, 0u};
++  if (IsZero64(lhs) || IsZero64(rhs)) return {psign, 0u};
++
++  // NOMUTANTS -- Conservative fast-path exponent gate (`ea` shifted by +/-1
++  // keeps `TwoProd` inputs in `[-901, 996]`, deep within normal binary64 range;
++  // boundary values route to the exact-equivalent `NormF64` slow path).
++  const int ea = static_cast<int>((lhs >> kF64SigBits) & kF64InfExp) - kF64Bias;
++  // NOMUTANTS -- Same conservative fast-path overlap invariant for `rhs`:
++  // +/-1 shifts cannot cause `TwoProd` underflow/overflow or alter the result.
++  const int eb = static_cast<int>((rhs >> kF64SigBits) & kF64InfExp) - kF64Bias;
++  constexpr int kFastPathMinExp = -900;
++  constexpr int kFastPathMaxInputExp = 995;
++  // NOMUTANTS -- `ea + eb < kF64Bias - 1` keeps `|a * b| < 2^1023 < DBL_MAX`
++  // with margin for `TwoProd`; +/-1 shifts agree bit-for-bit with `NormF64`.
++  constexpr int kFastPathMaxProdExp = kF64Bias - 2;
++  if (ABSL_PREDICT_TRUE(
++          ea > kFastPathMinExp && eb > kFastPathMinExp &&
++          ea < kFastPathMaxInputExp && eb < kFastPathMaxInputExp &&
++          (ea + eb) > kFastPathMinExp && (ea + eb) < kFastPathMaxProdExp)) {
++    const TwoProdResult prod =
++        TwoProd(absl::bit_cast<double>(lhs), absl::bit_cast<double>(rhs));
++    if (prod.err == 0.0) return {absl::bit_cast<uint64_t>(prod.prod), 0u};
++    const uint64_t pb = absl::bit_cast<uint64_t>(prod.prod);
++    const int ep = static_cast<int>((pb >> kF64SigBits) & kF64InfExp);
++    const int dir = std::signbit(prod.err) ? -1 : +1;
++    const uint64_t half_ulp_bits = static_cast<uint64_t>(ep - kF64SigPrecision)
++                                   << kF64SigBits;
++    const bool is_half =
++        (absl::bit_cast<uint64_t>(prod.err) & kF64AbsMask) == half_ulp_bits;
++    return ApplyDirSafeNormalF64(pb, dir, is_half, rm);
++  }
++  const NormF64Result a_norm = NormF64(lhs);
++  const NormF64Result b_norm = NormF64(rhs);
++  const TwoProdResult prod = TwoProd(a_norm.mantissa, b_norm.mantissa);
++  return PackHiLoScaledToF64(prod.prod, prod.err,
++                             a_norm.exponent + b_norm.exponent, rm);
++}
++
++// Divides IEEE binary64 `lhs` by `rhs` under `rm` (requires active
++// `ScopedHostFpuNearEven`).
++FpResult<uint64_t> F64DivCore(uint64_t lhs, uint64_t rhs, IeeeRoundingMode rm) {
++  if (IsNan64(lhs) || IsNan64(rhs)) {
++    return {kCanonF64, (IsSnan64(lhs) || IsSnan64(rhs)) ? kIeeeInvalidOp : 0u};
++  }
++  if ((IsInf64(lhs) && IsInf64(rhs)) || (IsZero64(lhs) && IsZero64(rhs))) {
++    return {kCanonF64, kIeeeInvalidOp};
++  }
++  const uint64_t qsign = (lhs ^ rhs) & kF64SignMask;
++  if (IsInf64(lhs)) return {qsign | kInfF64, 0u};
++  if (IsZero64(rhs)) return {qsign | kInfF64, kIeeeDivByZero};
++  if (IsZero64(lhs) || IsInf64(rhs)) return {qsign, 0u};
++
++  // NOMUTANTS -- Conservative fast-path exponent gate (`ea` shifted by +/-1
++  // keeps `q = a / b` and `TwoProd(q, b)` inside normal range `[-901, 996]`;
++  // boundary values agree bit-for-bit with the `NormF64` slow path).
++  const int ea = static_cast<int>((lhs >> kF64SigBits) & kF64InfExp) - kF64Bias;
++  // NOMUTANTS -- Same conservative fast-path overlap invariant for `rhs`:
++  // +/-1 shifts agree bit-for-bit with the `NormF64` slow path.
++  const int eb = static_cast<int>((rhs >> kF64SigBits) & kF64InfExp) - kF64Bias;
++  constexpr int kFastPathMinExp = -900;
++  constexpr int kFastPathMaxInputExp = 995;
++  constexpr int kFastPathMaxDivExp = 950;
++  if (ABSL_PREDICT_TRUE(
++          ea > kFastPathMinExp && eb > kFastPathMinExp &&
++          ea < kFastPathMaxInputExp && eb < kFastPathMaxInputExp &&
++          (ea - eb) > kFastPathMinExp && (ea - eb) < kFastPathMaxDivExp)) {
++    const double a = absl::bit_cast<double>(lhs);
++    const double b = absl::bit_cast<double>(rhs);
++    const double q = a / b;
++    const TwoProdResult prod = TwoProd(q, b);
++    const double rem = (a - prod.prod) - prod.err;
++    if (rem == 0.0) return {absl::bit_cast<uint64_t>(q), 0u};
++    const int dir = ((rem > 0.0) == (b > 0.0)) ? +1 : -1;
++    return ApplyDirSafeNormalF64(absl::bit_cast<uint64_t>(q), dir,
++                                 /*is_exact_half=*/false, rm);
++  }
++  const NormF64Result a_norm = NormF64(lhs);
++  const NormF64Result b_norm = NormF64(rhs);
++  const double q = a_norm.mantissa / b_norm.mantissa;
++  const int qexp = a_norm.exponent - b_norm.exponent;
++  const TwoProdResult prod = TwoProd(q, b_norm.mantissa);
++  const double rem = (a_norm.mantissa - prod.prod) - prod.err;
++  if (rem == 0.0) {
++    return PackHiLoScaledToF64(q, 0.0, qexp, rm);
++  }
++  const double lo_dir = (std::signbit(rem) != std::signbit(b_norm.mantissa))
++                            ? -0x1.0p-60
++                            : 0x1.0p-60;
++  return PackHiLoScaledToF64(q, lo_dir, qexp, rm);
++}
++
++// Computes square root of IEEE binary64 `value` under `rm` (requires active
++// `ScopedHostFpuNearEven`).
++FpResult<uint64_t> F64SqrtCore(uint64_t value, IeeeRoundingMode rm) {
++  if (IsNan64(value)) {
++    return {kCanonF64, IsSnan64(value) ? kIeeeInvalidOp : 0u};
++  }
++  if (IsZero64(value)) return {value, 0u};
++  if ((value >> kF64SignShift) != 0) return {kCanonF64, kIeeeInvalidOp};
++  if (IsInf64(value)) return {value, 0u};
++
++  constexpr uint64_t kSqrtMinSafeBiasedExp = 128;
++  constexpr int kSqrtSmallScaleHalfExp = -90;
++  constexpr uint64_t kSqrtMaxSafeBiasedExp = 1984;
++  constexpr int kSqrtLargeScaleHalfExp = 54;
++  double a = absl::bit_cast<double>(value);
++  int scale_sqrt = 0;
++  // Scale extreme exponents by an even power of 2 (`2^+180` or `2^-108`) so
++  // `q^2` stays within `TwoProd`'s safe normal range and the square-root
++  // exponent adjustment `scale_sqrt` remains exact.
++  if ((value >> kF64SigBits) <= kSqrtMinSafeBiasedExp) {
++    a *= 0x1.0p+180;
++    scale_sqrt = kSqrtSmallScaleHalfExp;
++  } else if ((value >> kF64SigBits) >= kSqrtMaxSafeBiasedExp) {
++    a *= 0x1.0p-108;
++    scale_sqrt = kSqrtLargeScaleHalfExp;
++  }
++  const double q = HwSqrt(a);
++  const TwoProdResult prod = TwoProd(q, q);
++  const double d = a - prod.prod;
++  const int dir = (d > prod.err) ? +1 : ((d < prod.err) ? -1 : 0);
++  uint64_t qb = absl::bit_cast<uint64_t>(q);
++  if (scale_sqrt < 0) {
++    qb -= static_cast<uint64_t>(-scale_sqrt) << kF64SigBits;
++  } else if (scale_sqrt > 0) {
++    qb += static_cast<uint64_t>(scale_sqrt) << kF64SigBits;
++  }
++  return ApplyDirSafeNormalF64(qb, dir, /*is_exact_half=*/false, rm);
++}
++
++#pragma STDC FENV_ACCESS OFF
++
++// Computes exact-rounded `(lhs * rhs) + addend` under `rm` via `uint128`
++// arithmetic. Requires finite inputs with `lhs` and `rhs` non-zero.
++FpResult<uint64_t> Int128F64MulAdd(uint64_t lhs, uint64_t rhs, uint64_t addend,
++                                   IeeeRoundingMode rm) {
++  struct UnpackedF64 {
++    int exponent = 0;
++    uint64_t significand = 0;
++  };
++  auto unpack = [](uint64_t u) -> UnpackedF64 {
++    const NormF64Result norm = NormF64(u);
++    return {norm.exponent,
++            (uint64_t{1} << kF64SigBits) |
++                (absl::bit_cast<uint64_t>(norm.mantissa) & kF64FracMask)};
++  };
++  // Align 53-bit significands to bit 125 (`53 + 72`) so `p_128 + c_val` stays
++  // strictly below `2^128` while retaining rounding/sticky bits.
++  constexpr int kProdNormBit = 125;
++  constexpr int kUint128Bits = 128;
++  constexpr int kAddendAlignShift = kProdNormBit - kF64SigBits;
++  const bool psign = ((lhs ^ rhs) >> kF64SignShift) != 0;
++  const bool csign = (addend >> kF64SignShift) != 0;
++  const UnpackedF64 a = unpack(lhs);
++  const UnpackedF64 b = unpack(rhs);
++  const uint64_t sa = a.significand;
++  const uint64_t sb = b.significand;
++  absl::uint128 p_128 = static_cast<absl::uint128>(sa << kF64ExpBits) *
++                        static_cast<absl::uint128>(sb << kF64ExpBits);
++  int ep = a.exponent + b.exponent;
++  // NOMUTANTS -- Keeping `p_128`'s MSB at `kProdNormBit` (125) aligns `p_128`
++  // with `c_val`, while always taking `p_128 >> 2; ++ep` vs `p_128 >> 1; ep`
++  // is equivalent here: `(sa << 11) * (sb << 11)` has 22 trailing zero bits
++  // (no bit loss) and remains `< 2^127` (`p_128 + c_val < 2^127 + 2^126 <
++  // 2^128`) before `exp_res = er + (top_bit - kProdNormBit)` normalizes both
++  // paths.
++  if ((absl::Uint128High64(p_128) >> kF64SignShift) != 0) {
++    p_128 >>= 2;
++    ++ep;
++  } else {
++    p_128 >>= 1;
++  }
++
++  absl::uint128 c_val = 0;
++  bool c_sticky = false;
++  bool p_sticky = false;
++  int er = ep;
++  if (!IsZero64(addend)) {
++    const UnpackedF64 c = unpack(addend);
++    const int ec = c.exponent;
++    const uint64_t sc = c.significand;
++    c_val = static_cast<absl::uint128>(sc) << kAddendAlignShift;
++    const int diff = ep - ec;
++    if (diff > 0) {
++      if (diff > kProdNormBit) {
++        c_sticky = true;
++        c_val = 0;
++      } else {
++        const absl::uint128 mask = (absl::uint128{1} << diff) - 1;
++        c_sticky = (c_val & mask) != 0;
++        c_val >>= diff;
++      }
++    } else if (diff < 0) {
++      const int sh = -diff;
++      if (sh >= kUint128Bits) {
++        p_sticky = true;
++        p_128 = 0;
++      } else {
++        const absl::uint128 mask = (absl::uint128{1} << sh) - 1;
++        p_sticky = (p_128 & mask) != 0;
++        p_128 >>= sh;
++      }
++      er = ec;
++    }
++  }
++
++  absl::uint128 mag = 0;
++  bool sticky = p_sticky || c_sticky;
++  bool rsign = psign;
++  // `IsZero64(addend)` leaves `c_val == 0` and `c_sticky == false`, so
++  // `p_128 > c_val` handles it with `mag = p_128` and `rsign = psign`.
++  if (psign == csign) {
++    mag = p_128 + c_val;
++  } else if (p_128 > c_val) {
++    mag = p_128 - c_val - (c_sticky ? absl::uint128{1} : absl::uint128{0});
++  } else {
++    // Both `p_128` and `c_val` start in `[2^125, 2^126)` before alignment, so
++    // shifting only `p_128` (`p_sticky`) guarantees `c_val > p_128`, while
++    // `c_val == p_128` produces `mag == 0` handled immediately below.
++    mag = c_val - p_128 - (p_sticky ? absl::uint128{1} : absl::uint128{0});
++    rsign = csign;
++  }
++  if (mag == 0) {
++    return {rm == IeeeRoundingMode::kRoundDown ? kF64SignMask : uint64_t{0},
++            0u};
++  }
++  const uint64_t hi = absl::Uint128High64(mag);
++  const uint64_t lo = absl::Uint128Low64(mag);
++  const int top_bit =
++      (hi != 0) ? (kF64SignShift + static_cast<int>(absl::bit_width(hi)))
++                : (static_cast<int>(absl::bit_width(lo)) - 1);
++  const int exp_res = er + (top_bit - kProdNormBit);
++  const int shift = top_bit - kF64SigPrecision;
++  if (shift < 0) {
++    mag <<= -shift;
++  } else if (shift > 0) {
++    // `mag < 2^127` (`top_bit <= 126`), so `shift <= 73 < kUint128Bits`.
++    const absl::uint128 mask = (absl::uint128{1} << shift) - 1;
++    if ((mag & mask) != 0) sticky = true;
++    mag >>= shift;
++  }
++  return PackScaled54ToF64(rsign, exp_res, absl::Uint128Low64(mag), sticky, rm);
++}
++
++// Computes fused binary64 `(lhs * rhs) + addend` under `rm`.
++FpResult<uint64_t> F64MulAddCore(uint64_t lhs, uint64_t rhs, uint64_t addend,
++                                 IeeeRoundingMode rm) {
++  if ((IsInf64(lhs) && IsZero64(rhs)) || (IsZero64(lhs) && IsInf64(rhs))) {
++    return {kCanonF64, kIeeeInvalidOp};
++  }
++  if (IsNan64(lhs) || IsNan64(rhs) || IsNan64(addend)) {
++    const uint32_t flags = (IsSnan64(lhs) || IsSnan64(rhs) || IsSnan64(addend))
++                               ? kIeeeInvalidOp
++                               : 0u;
++    return {kCanonF64, flags};
++  }
++  if (IsInf64(lhs) || IsInf64(rhs) || IsInf64(addend)) {
++    const uint64_t psign = (lhs ^ rhs) & kF64SignMask;
++    if ((IsInf64(lhs) || IsInf64(rhs)) && IsInf64(addend) &&
++        psign != (addend & kF64SignMask)) {
++      return {kCanonF64, kIeeeInvalidOp};
++    }
++    const uint64_t sign =
++        (IsInf64(lhs) || IsInf64(rhs)) ? psign : (addend & kF64SignMask);
++    return {sign | kInfF64, 0u};
++  }
++  if (IsZero64(lhs) || IsZero64(rhs)) {
++    if (IsZero64(addend)) {
++      const uint64_t psign = (lhs ^ rhs) & kF64SignMask;
++      const uint64_t zsign =
++          (psign == (addend & kF64SignMask))
++              ? psign
++              : (rm == IeeeRoundingMode::kRoundDown ? kF64SignMask
++                                                    : uint64_t{0});
++      return {zsign, 0u};
++    }
++    return {addend, 0u};
++  }
++  return Int128F64MulAdd(lhs, rhs, addend, rm);
++}
++
++// Converts encoded IEEE float `raw` (`kSigBits`, `kExpBits`, `kBias`) to
++// integer `IntT` rounded under `rm` with out-of-range/NaN saturation, using
++// pure bitwise arithmetic (zero FPU or `libm` calls).
++template <int kSigBits, int kExpBits, int kBias, typename IntT>
++FpResult<IntT> FloatBitsToInt(uint64_t raw, IeeeRoundingMode rm) {
++  constexpr IntT kMinLim = std::numeric_limits<IntT>::min();
++  constexpr IntT kMaxLim = std::numeric_limits<IntT>::max();
++  constexpr uint64_t kAbsMask =
++      (uint64_t{1} << (kExpBits + kSigBits)) - uint64_t{1};
++  constexpr uint64_t kInfRaw = ((uint64_t{1} << kExpBits) - uint64_t{1})
++                               << kSigBits;
++  constexpr uint64_t kSigMask = (uint64_t{1} << kSigBits) - uint64_t{1};
++  const uint64_t mag_bits = raw & kAbsMask;
++  const bool sign = ((raw >> (kExpBits + kSigBits)) & uint64_t{1}) != 0;
++  if (mag_bits > kInfRaw) return {kMaxLim, kIeeeInvalidOp};
++  if (mag_bits == kInfRaw) return {sign ? kMinLim : kMaxLim, kIeeeInvalidOp};
++  if (mag_bits == 0) return {IntT{0}, 0u};
++
++  static_assert(kBias >= 2, "Subnormals must lie strictly below 0.5.");
++  const uint64_t exp_raw = mag_bits >> kSigBits;
++  const uint64_t frac = mag_bits & kSigMask;
++  // Subnormals (`exp_raw == 0`) have `exp_unb == -kBias < -1` and enter the
++  // small-magnitude branch directly.
++  const int exp_unb = static_cast<int>(exp_raw) - kBias;
++  if (exp_unb < -1) {
++    const bool inc = (rm == IeeeRoundingMode::kRoundDown && sign) ||
++                     (rm == IeeeRoundingMode::kRoundUp && !sign);
++    if (inc) {
++      if (sign && !std::is_signed_v<IntT>) {
++        return {IntT{0}, kIeeeInvalidOp};
++      }
++      return {sign ? static_cast<IntT>(-1) : static_cast<IntT>(1),
++              kIeeeInexact};
++    }
++    return {IntT{0}, kIeeeInexact};
++  }
++  const uint64_t sig = (uint64_t{1} << kSigBits) | frac;
++  if (exp_unb >= kF64Bits) {
++    return {sign ? kMinLim : kMaxLim, kIeeeInvalidOp};
++  }
++
++  uint64_t mag = 0;
++  bool inexact = false;
++  if (exp_unb >= kSigBits) {
++    mag = sig << (exp_unb - kSigBits);
++  } else {
++    const int frac_bits = kSigBits - exp_unb;
++    const uint64_t q = sig >> frac_bits;
++    const uint64_t half = uint64_t{1} << (frac_bits - 1);
++    const uint64_t rem = sig & ((uint64_t{1} << frac_bits) - uint64_t{1});
++    inexact = (rem != 0);
++    const bool inc = ShouldIncrement(q, ClassifyRemainder(rem, half), sign, rm);
++    mag = q + (inc ? uint64_t{1} : uint64_t{0});
++  }
++
++  if constexpr (std::is_signed_v<IntT>) {
++    constexpr int kWidth = static_cast<int>(sizeof(IntT) * kBitsPerByte);
++    const uint32_t flags = inexact ? kIeeeInexact : 0u;
++    if (sign) {
++      const uint64_t max_neg = uint64_t{1} << (kWidth - 1);
++      if (mag > max_neg) return {kMinLim, kIeeeInvalidOp};
++      // Unsigned negation avoids signed-overflow UB on `-INT_MIN` when
++      // `mag == max_neg`, relying on standard two's-complement conversion.
++      return {static_cast<IntT>(uint64_t{0} - mag), flags};
++    }
++    const uint64_t max_pos = static_cast<uint64_t>(kMaxLim);
++    if (mag > max_pos) return {kMaxLim, kIeeeInvalidOp};
++    return {static_cast<IntT>(mag), flags};
++  } else {
++    const uint64_t max_pos = static_cast<uint64_t>(kMaxLim);
++    if (sign && mag != 0) return {IntT{0}, kIeeeInvalidOp};
++    // Non-zero negative inputs returned above, and zero cannot exceed
++    // `max_pos`.
++    if (mag > max_pos) return {kMaxLim, kIeeeInvalidOp};
++    return {static_cast<IntT>(mag), inexact ? kIeeeInexact : 0u};
++  }
++}
++
++// Converts integer `v` of type `IntT` to encoded IEEE float `OutT` (`kSigBits`,
++// `kExpBits`, `kBias`) under rounding mode `rm` using pure bitwise arithmetic.
++template <int kSigBits, int kExpBits, int kBias, typename OutT, typename IntT>
++FpResult<OutT> IntToFloatBits(IntT v, IeeeRoundingMode rm) {
++  if (v == 0) return {OutT{0}, 0u};
++  using UIntT = std::make_unsigned_t<IntT>;
++  const bool sign = std::is_signed_v<IntT> && (v < 0);
++  const uint64_t mag =
++      sign ? (uint64_t{0} - static_cast<uint64_t>(static_cast<int64_t>(v)))
++           : static_cast<uint64_t>(static_cast<UIntT>(v));
++  const int msb = static_cast<int>(absl::bit_width(mag)) - 1;
++  const uint64_t sbit =
++      sign ? (uint64_t{1} << (kExpBits + kSigBits)) : uint64_t{0};
++
++  uint64_t sig_target = 0;
++  int exp_unb = msb;
++  uint32_t flags = 0;
++  if (msb <= kSigBits) {
++    sig_target = mag << (kSigBits - msb);
++  } else {
++    const int drop = msb - kSigBits;
++    sig_target = mag >> drop;
++    const uint64_t half = uint64_t{1} << (drop - 1);
++    const uint64_t rem = mag & ((uint64_t{1} << drop) - uint64_t{1});
++    const bool inexact = (rem != 0);
++    if (inexact) flags |= kIeeeInexact;
++    if (ShouldIncrement(sig_target, ClassifyRemainder(rem, half), sign, rm)) {
++      sig_target += uint64_t{1};
++    }
++    if (sig_target >= (uint64_t{2} << kSigBits)) {
++      // NOMUTANTS -- Rounding overflow from `[2^kSigBits, 2^(kSigBits+1)-1]`
++      // lands on exact `2^(kSigBits+1)`, which already has zero low `kSigBits`
++      // before `(sig_target & kSigMask)`. Keep the shift to preserve a
++      // normalized `[2^kSigBits, 2^(kSigBits+1)-1]` significand.
++      sig_target >>= 1;
++      ++exp_unb;
++    }
++  }
++  if (exp_unb > kBias) {
++    const bool max_finite = (rm == IeeeRoundingMode::kRoundTowardsZero) ||
++                            (rm == IeeeRoundingMode::kRoundDown && !sign) ||
++                            (rm == IeeeRoundingMode::kRoundUp && sign);
++    const uint64_t inf = ((uint64_t{1} << kExpBits) - uint64_t{1}) << kSigBits;
++    return {static_cast<OutT>(sbit | (max_finite ? (inf - uint64_t{1}) : inf)),
++            kIeeeOverflow | kIeeeInexact};
++  }
++  const uint64_t exp_field = static_cast<uint64_t>(exp_unb + kBias);
++  const uint64_t frac = sig_target & ((uint64_t{1} << kSigBits) - uint64_t{1});
++  return {static_cast<OutT>(sbit | (exp_field << kSigBits) | frac), flags};
++}
++
++// Applies pure-integer ternary operation `core_fn` element-wise across `lhs`,
++// `rhs`, `addend`, and `out` under `rm` without modifying host FPU state,
++// returning the bitwise-OR of per-element flags.
++template <typename T, typename CoreFn>
++uint32_t RunTernaryBatchUnguarded(absl::Span<const T> lhs,
++                                  absl::Span<const T> rhs,
++                                  absl::Span<const T> addend,
++                                  IeeeRoundingMode rm, absl::Span<T> out,
++                                  CoreFn core_fn) {
++  const size_t n =
++      std::min({lhs.size(), rhs.size(), addend.size(), out.size()});
++  uint32_t fflags = 0;
++  for (size_t i = 0; i < n; ++i) {
++    const FpResult<T> r = core_fn(lhs[i], rhs[i], addend[i], rm);
++    out[i] = r.value;
++    fflags |= r.fflags;
++  }
++  return fflags;
++}
++
++// Required here (matching the EFT section above) so inlined `core_fn` host FP
++// operations cannot be folded or hoisted outside `ScopedHostFpuNearEven`.
++#pragma STDC FENV_ACCESS ON
++
++// Applies unary FP operation `core_fn` element-wise across `src` and `out`
++// under `rm` with an active `ScopedHostFpuNearEven`, returning the bitwise-OR
++// of per-element flags.
++template <typename T, typename CoreFn>
++uint32_t RunUnaryBatch(absl::Span<const T> src, IeeeRoundingMode rm,
++                       absl::Span<T> out, CoreFn core_fn) {
++  ScopedHostFpuNearEven fpu_guard;
++  const size_t n = std::min(src.size(), out.size());
++  uint32_t fflags = 0;
++  for (size_t i = 0; i < n; ++i) {
++    const FpResult<T> r = core_fn(src[i], rm);
++    out[i] = r.value;
++    fflags |= r.fflags;
++  }
++  return fflags;
++}
++
++// Applies binary FP operation `core_fn` element-wise across `lhs`, `rhs`, and
++// `out` under `rm` with an active `ScopedHostFpuNearEven`, returning the
++// bitwise-OR of per-element flags.
++template <typename T, typename CoreFn>
++uint32_t RunBinaryBatch(absl::Span<const T> lhs, absl::Span<const T> rhs,
++                        IeeeRoundingMode rm, absl::Span<T> out,
++                        CoreFn core_fn) {
++  ScopedHostFpuNearEven fpu_guard;
++  const size_t n = std::min({lhs.size(), rhs.size(), out.size()});
++  uint32_t fflags = 0;
++  for (size_t i = 0; i < n; ++i) {
++    const FpResult<T> r = core_fn(lhs[i], rhs[i], rm);
++    out[i] = r.value;
++    fflags |= r.fflags;
++  }
++  return fflags;
++}
++
++// Applies ternary FP operation `core_fn` element-wise across `lhs`, `rhs`,
++// `addend`, and `out` under `rm` with an active `ScopedHostFpuNearEven`,
++// returning the bitwise-OR of per-element flags.
++template <typename T, typename CoreFn>
++uint32_t RunTernaryBatch(absl::Span<const T> lhs, absl::Span<const T> rhs,
++                         absl::Span<const T> addend, IeeeRoundingMode rm,
++                         absl::Span<T> out, CoreFn core_fn) {
++  ScopedHostFpuNearEven fpu_guard;
++  const size_t n =
++      std::min({lhs.size(), rhs.size(), addend.size(), out.size()});
++  uint32_t fflags = 0;
++  for (size_t i = 0; i < n; ++i) {
++    const FpResult<T> r = core_fn(lhs[i], rhs[i], addend[i], rm);
++    out[i] = r.value;
++    fflags |= r.fflags;
++  }
++  return fflags;
++}
++
++}  // namespace
++
++FpResult<uint16_t> F16Add(uint16_t lhs, uint16_t rhs, IeeeRoundingMode rm) {
++  ScopedHostFpuNearEven fpu_guard;
++  return NarrowAddCore<F16Traits>(lhs, rhs, rm);
++}
++
++FpResult<uint16_t> F16Sub(uint16_t lhs, uint16_t rhs, IeeeRoundingMode rm) {
++  ScopedHostFpuNearEven fpu_guard;
++  return NarrowAddCore<F16Traits>(
++      lhs, static_cast<uint16_t>(rhs ^ F16Traits::kSignMask), rm);
++}
++
++FpResult<uint16_t> F16Mul(uint16_t lhs, uint16_t rhs, IeeeRoundingMode rm) {
++  ScopedHostFpuNearEven fpu_guard;
++  return NarrowMulCore<F16Traits>(lhs, rhs, rm);
++}
++
++FpResult<uint16_t> F16Div(uint16_t lhs, uint16_t rhs, IeeeRoundingMode rm) {
++  ScopedHostFpuNearEven fpu_guard;
++  return NarrowDivCore<F16Traits>(lhs, rhs, rm);
++}
++
++FpResult<uint16_t> F16Sqrt(uint16_t value, IeeeRoundingMode rm) {
++  ScopedHostFpuNearEven fpu_guard;
++  return NarrowSqrtCore<F16Traits>(value, rm);
++}
++
++FpResult<uint16_t> F16MulAdd(uint16_t lhs, uint16_t rhs, uint16_t addend,
++                             IeeeRoundingMode rm) {
++  ScopedHostFpuNearEven fpu_guard;
++  return NarrowMulAddCore<F16Traits>(lhs, rhs, addend, rm);
++}
++
++FpResult<uint16_t> Bf16Add(uint16_t lhs, uint16_t rhs, IeeeRoundingMode rm) {
++  ScopedHostFpuNearEven fpu_guard;
++  return NarrowAddCore<Bf16Traits>(lhs, rhs, rm);
++}
++
++FpResult<uint16_t> Bf16Sub(uint16_t lhs, uint16_t rhs, IeeeRoundingMode rm) {
++  ScopedHostFpuNearEven fpu_guard;
++  return NarrowAddCore<Bf16Traits>(
++      lhs, static_cast<uint16_t>(rhs ^ Bf16Traits::kSignMask), rm);
++}
++
++FpResult<uint16_t> Bf16Mul(uint16_t lhs, uint16_t rhs, IeeeRoundingMode rm) {
++  ScopedHostFpuNearEven fpu_guard;
++  return NarrowMulCore<Bf16Traits>(lhs, rhs, rm);
++}
++
++FpResult<uint16_t> Bf16MulAdd(uint16_t lhs, uint16_t rhs, uint16_t addend,
++                              IeeeRoundingMode rm) {
++  ScopedHostFpuNearEven fpu_guard;
++  return NarrowMulAddCore<Bf16Traits>(lhs, rhs, addend, rm);
++}
++
++FpResult<uint32_t> F32Add(uint32_t lhs, uint32_t rhs, IeeeRoundingMode rm) {
++  ScopedHostFpuNearEven fpu_guard;
++  return NarrowAddCore<F32Traits>(lhs, rhs, rm);
++}
++
++FpResult<uint32_t> F32Sub(uint32_t lhs, uint32_t rhs, IeeeRoundingMode rm) {
++  ScopedHostFpuNearEven fpu_guard;
++  return NarrowAddCore<F32Traits>(lhs, rhs ^ F32Traits::kSignMask, rm);
++}
++
++FpResult<uint32_t> F32Mul(uint32_t lhs, uint32_t rhs, IeeeRoundingMode rm) {
++  ScopedHostFpuNearEven fpu_guard;
++  return NarrowMulCore<F32Traits>(lhs, rhs, rm);
++}
++
++FpResult<uint32_t> F32Div(uint32_t lhs, uint32_t rhs, IeeeRoundingMode rm) {
++  ScopedHostFpuNearEven fpu_guard;
++  return NarrowDivCore<F32Traits>(lhs, rhs, rm);
++}
++
++FpResult<uint32_t> F32Sqrt(uint32_t value, IeeeRoundingMode rm) {
++  ScopedHostFpuNearEven fpu_guard;
++  return NarrowSqrtCore<F32Traits>(value, rm);
++}
++
++FpResult<uint32_t> F32MulAdd(uint32_t lhs, uint32_t rhs, uint32_t addend,
++                             IeeeRoundingMode rm) {
++  ScopedHostFpuNearEven fpu_guard;
++  return NarrowMulAddCore<F32Traits>(lhs, rhs, addend, rm);
++}
++
++FpResult<uint64_t> F64Add(uint64_t lhs, uint64_t rhs, IeeeRoundingMode rm) {
++  ScopedHostFpuNearEven fpu_guard;
++  return F64AddCore(lhs, rhs, rm);
++}
++
++FpResult<uint64_t> F64Sub(uint64_t lhs, uint64_t rhs, IeeeRoundingMode rm) {
++  ScopedHostFpuNearEven fpu_guard;
++  return F64AddCore(lhs, rhs ^ kF64SignMask, rm);
++}
++
++FpResult<uint64_t> F64Mul(uint64_t lhs, uint64_t rhs, IeeeRoundingMode rm) {
++  ScopedHostFpuNearEven fpu_guard;
++  return F64MulCore(lhs, rhs, rm);
++}
++
++FpResult<uint64_t> F64Div(uint64_t lhs, uint64_t rhs, IeeeRoundingMode rm) {
++  ScopedHostFpuNearEven fpu_guard;
++  return F64DivCore(lhs, rhs, rm);
++}
++
++FpResult<uint64_t> F64Sqrt(uint64_t value, IeeeRoundingMode rm) {
++  ScopedHostFpuNearEven fpu_guard;
++  return F64SqrtCore(value, rm);
++}
++
++uint32_t F32AddBatch(absl::Span<const uint32_t> lhs,
++                     absl::Span<const uint32_t> rhs, IeeeRoundingMode rm,
++                     absl::Span<uint32_t> out) {
++  return RunBinaryBatch(lhs, rhs, rm, out, NarrowAddCore<F32Traits>);
++}
++
++uint32_t F32SubBatch(absl::Span<const uint32_t> lhs,
++                     absl::Span<const uint32_t> rhs, IeeeRoundingMode rm,
++                     absl::Span<uint32_t> out) {
++  return RunBinaryBatch(
++      lhs, rhs, rm, out, [](uint32_t a, uint32_t b, IeeeRoundingMode mode) {
++        return NarrowAddCore<F32Traits>(a, b ^ F32Traits::kSignMask, mode);
++      });
++}
++
++uint32_t F32MulBatch(absl::Span<const uint32_t> lhs,
++                     absl::Span<const uint32_t> rhs, IeeeRoundingMode rm,
++                     absl::Span<uint32_t> out) {
++  return RunBinaryBatch(lhs, rhs, rm, out, NarrowMulCore<F32Traits>);
++}
++
++uint32_t F32DivBatch(absl::Span<const uint32_t> lhs,
++                     absl::Span<const uint32_t> rhs, IeeeRoundingMode rm,
++                     absl::Span<uint32_t> out) {
++  return RunBinaryBatch(lhs, rhs, rm, out, NarrowDivCore<F32Traits>);
++}
++
++uint32_t F32SqrtBatch(absl::Span<const uint32_t> src, IeeeRoundingMode rm,
++                      absl::Span<uint32_t> out) {
++  return RunUnaryBatch(src, rm, out, NarrowSqrtCore<F32Traits>);
++}
++
++uint32_t F32MulAddBatch(absl::Span<const uint32_t> lhs,
++                        absl::Span<const uint32_t> rhs,
++                        absl::Span<const uint32_t> addend, IeeeRoundingMode rm,
++                        absl::Span<uint32_t> out) {
++  return RunTernaryBatch(lhs, rhs, addend, rm, out,
++                         NarrowMulAddCore<F32Traits>);
++}
++
++uint32_t F64AddBatch(absl::Span<const uint64_t> lhs,
++                     absl::Span<const uint64_t> rhs, IeeeRoundingMode rm,
++                     absl::Span<uint64_t> out) {
++  return RunBinaryBatch(lhs, rhs, rm, out, F64AddCore);
++}
++
++uint32_t F64SubBatch(absl::Span<const uint64_t> lhs,
++                     absl::Span<const uint64_t> rhs, IeeeRoundingMode rm,
++                     absl::Span<uint64_t> out) {
++  return RunBinaryBatch(lhs, rhs, rm, out,
++                        [](uint64_t a, uint64_t b, IeeeRoundingMode mode) {
++                          return F64AddCore(a, b ^ kF64SignMask, mode);
++                        });
++}
++
++uint32_t F64MulBatch(absl::Span<const uint64_t> lhs,
++                     absl::Span<const uint64_t> rhs, IeeeRoundingMode rm,
++                     absl::Span<uint64_t> out) {
++  return RunBinaryBatch(lhs, rhs, rm, out, F64MulCore);
++}
++
++uint32_t F64DivBatch(absl::Span<const uint64_t> lhs,
++                     absl::Span<const uint64_t> rhs, IeeeRoundingMode rm,
++                     absl::Span<uint64_t> out) {
++  return RunBinaryBatch(lhs, rhs, rm, out, F64DivCore);
++}
++
++uint32_t F64SqrtBatch(absl::Span<const uint64_t> src, IeeeRoundingMode rm,
++                      absl::Span<uint64_t> out) {
++  return RunUnaryBatch(src, rm, out, F64SqrtCore);
++}
++
++#pragma STDC FENV_ACCESS OFF
++
++FpResult<uint64_t> F64MulAdd(uint64_t lhs, uint64_t rhs, uint64_t addend,
++                             IeeeRoundingMode rm) {
++  return F64MulAddCore(lhs, rhs, addend, rm);
++}
++
++uint32_t F64MulAddBatch(absl::Span<const uint64_t> lhs,
++                        absl::Span<const uint64_t> rhs,
++                        absl::Span<const uint64_t> addend, IeeeRoundingMode rm,
++                        absl::Span<uint64_t> out) {
++  return RunTernaryBatchUnguarded(lhs, rhs, addend, rm, out, F64MulAddCore);
++}
++
++FpResult<uint32_t> F16ToF32(uint16_t value) {
++  if (F16Traits::IsNan(value)) {
++    return {kCanonF32, F16Traits::IsSnan(value) ? kIeeeInvalidOp : 0u};
++  }
++  const uint32_t sign = static_cast<uint32_t>(value >> F16Traits::kSignShift)
++                        << F32Traits::kSignShift;
++  uint32_t exp = (value >> F16Traits::kSigBits) & F16Traits::kExpMaskRaw;
++  uint32_t sig = value & F16Traits::kSigMaskRaw;
++  if (exp == F16Traits::kExpMaskRaw) return {sign | kInfF32, 0u};
++  if (exp == 0) {
++    if (sig == 0) return {sign, 0u};
++    const int shift =
++        (F16Traits::kSigBits + 1) - static_cast<int>(absl::bit_width(sig));
++    sig = (sig << shift) & F16Traits::kSigMaskRaw;
++    exp = static_cast<uint32_t>(F32Traits::kBias - (F16Traits::kBias - 1) -
++                                shift);
++  } else {
++    exp += F32Traits::kBias - F16Traits::kBias;
++  }
++  return {sign | (exp << F32Traits::kSigBits) |
++              (sig << (F32Traits::kSigBits - F16Traits::kSigBits)),
++          0u};
++}
++
++FpResult<uint64_t> F16ToF64(uint16_t value) {
++  if (F16Traits::IsNan(value)) {
++    return {kCanonF64, F16Traits::IsSnan(value) ? kIeeeInvalidOp : 0u};
++  }
++  if (F16Traits::IsInf(value)) {
++    return {(static_cast<uint64_t>(value >> F16Traits::kSignShift)
++             << kF64SignShift) |
++                kInfF64,
++            0u};
++  }
++  return {FiniteBitsToF64Bits<F16Traits>(value), 0u};
++}
++
++FpResult<uint16_t> F32ToF16(uint32_t value, IeeeRoundingMode rm) {
++  if (F32Traits::IsNan(value)) {
++    return {kCanonF16, F32Traits::IsSnan(value) ? kIeeeInvalidOp : 0u};
++  }
++  if (F32Traits::IsInf(value)) {
++    return {static_cast<uint16_t>(
++                ((value >> (F32Traits::kSignShift - F16Traits::kSignShift)) &
++                 F16Traits::kSignMask) |
++                kInfF16),
++            0u};
++  }
++  return PackFromDoubleImpl<F16Traits::kSigBits, F16Traits::kExpBits,
++                            F16Traits::kBias, kCanonF16, uint16_t>(
++      FiniteBitsToF64Bits<F32Traits>(value), rm);
++}
++
++FpResult<uint16_t> F64ToF16(uint64_t value, IeeeRoundingMode rm) {
++  return PackFromDoubleImpl<F16Traits::kSigBits, F16Traits::kExpBits,
++                            F16Traits::kBias, kCanonF16, uint16_t>(value, rm);
++}
++
++FpResult<uint64_t> F32ToF64(uint32_t value) {
++  if (F32Traits::IsNan(value)) {
++    return {kCanonF64, F32Traits::IsSnan(value) ? kIeeeInvalidOp : 0u};
++  }
++  if (F32Traits::IsInf(value)) {
++    return {(static_cast<uint64_t>(value >> F32Traits::kSignShift)
++             << kF64SignShift) |
++                kInfF64,
++            0u};
++  }
++  return {FiniteBitsToF64Bits<F32Traits>(value), 0u};
++}
++
++FpResult<uint32_t> F64ToF32(uint64_t value, IeeeRoundingMode rm) {
++  return PackFromDoubleImpl<F32Traits::kSigBits, F32Traits::kExpBits,
++                            F32Traits::kBias, kCanonF32, uint32_t>(value, rm);
++}
++
++FpResult<uint32_t> Bf16ToF32(uint16_t value) {
++  if (Bf16Traits::IsNan(value)) {
++    return {kCanonF32, Bf16Traits::IsSnan(value) ? kIeeeInvalidOp : 0u};
++  }
++  return {static_cast<uint32_t>(value)
++              << (F32Traits::kSignShift - Bf16Traits::kSignShift),
++          0u};
++}
++
++FpResult<uint16_t> F32ToBf16(uint32_t value, IeeeRoundingMode rm) {
++  if (F32Traits::IsNan(value)) {
++    return {kCanonBf16, F32Traits::IsSnan(value) ? kIeeeInvalidOp : 0u};
++  }
++  if (F32Traits::IsInf(value)) {
++    return {static_cast<uint16_t>(
++                ((value >> (F32Traits::kSignShift - Bf16Traits::kSignShift)) &
++                 Bf16Traits::kSignMask) |
++                kInfBf16),
++            0u};
++  }
++  return PackFromDoubleImpl<Bf16Traits::kSigBits, Bf16Traits::kExpBits,
++                            Bf16Traits::kBias, kCanonBf16, uint16_t>(
++      FiniteBitsToF64Bits<F32Traits>(value), rm);
++}
++
++FpResult<int32_t> F16ToI32(uint16_t value, IeeeRoundingMode rm) {
++  return FloatBitsToInt<F16Traits::kSigBits, F16Traits::kExpBits,
++                        F16Traits::kBias, int32_t>(value, rm);
++}
++FpResult<uint32_t> F16ToU32(uint16_t value, IeeeRoundingMode rm) {
++  return FloatBitsToInt<F16Traits::kSigBits, F16Traits::kExpBits,
++                        F16Traits::kBias, uint32_t>(value, rm);
++}
++FpResult<int64_t> F16ToI64(uint16_t value, IeeeRoundingMode rm) {
++  return FloatBitsToInt<F16Traits::kSigBits, F16Traits::kExpBits,
++                        F16Traits::kBias, int64_t>(value, rm);
++}
++FpResult<uint64_t> F16ToU64(uint16_t value, IeeeRoundingMode rm) {
++  return FloatBitsToInt<F16Traits::kSigBits, F16Traits::kExpBits,
++                        F16Traits::kBias, uint64_t>(value, rm);
++}
++
++FpResult<int32_t> F32ToI32(uint32_t value, IeeeRoundingMode rm) {
++  return FloatBitsToInt<F32Traits::kSigBits, F32Traits::kExpBits,
++                        F32Traits::kBias, int32_t>(value, rm);
++}
++FpResult<uint32_t> F32ToU32(uint32_t value, IeeeRoundingMode rm) {
++  return FloatBitsToInt<F32Traits::kSigBits, F32Traits::kExpBits,
++                        F32Traits::kBias, uint32_t>(value, rm);
++}
++FpResult<int64_t> F32ToI64(uint32_t value, IeeeRoundingMode rm) {
++  return FloatBitsToInt<F32Traits::kSigBits, F32Traits::kExpBits,
++                        F32Traits::kBias, int64_t>(value, rm);
++}
++FpResult<uint64_t> F32ToU64(uint32_t value, IeeeRoundingMode rm) {
++  return FloatBitsToInt<F32Traits::kSigBits, F32Traits::kExpBits,
++                        F32Traits::kBias, uint64_t>(value, rm);
++}
++
++FpResult<int32_t> F64ToI32(uint64_t value, IeeeRoundingMode rm) {
++  return FloatBitsToInt<kF64SigBits, kF64ExpBits, kF64Bias, int32_t>(value, rm);
++}
++FpResult<uint32_t> F64ToU32(uint64_t value, IeeeRoundingMode rm) {
++  return FloatBitsToInt<kF64SigBits, kF64ExpBits, kF64Bias, uint32_t>(value,
++                                                                      rm);
++}
++FpResult<int64_t> F64ToI64(uint64_t value, IeeeRoundingMode rm) {
++  return FloatBitsToInt<kF64SigBits, kF64ExpBits, kF64Bias, int64_t>(value, rm);
++}
++FpResult<uint64_t> F64ToU64(uint64_t value, IeeeRoundingMode rm) {
++  return FloatBitsToInt<kF64SigBits, kF64ExpBits, kF64Bias, uint64_t>(value,
++                                                                      rm);
++}
++
++FpResult<uint16_t> I32ToF16(int32_t value, IeeeRoundingMode rm) {
++  return IntToFloatBits<F16Traits::kSigBits, F16Traits::kExpBits,
++                        F16Traits::kBias, uint16_t>(value, rm);
++}
++FpResult<uint16_t> U32ToF16(uint32_t value, IeeeRoundingMode rm) {
++  return IntToFloatBits<F16Traits::kSigBits, F16Traits::kExpBits,
++                        F16Traits::kBias, uint16_t>(value, rm);
++}
++FpResult<uint16_t> I64ToF16(int64_t value, IeeeRoundingMode rm) {
++  return IntToFloatBits<F16Traits::kSigBits, F16Traits::kExpBits,
++                        F16Traits::kBias, uint16_t>(value, rm);
++}
++FpResult<uint16_t> U64ToF16(uint64_t value, IeeeRoundingMode rm) {
++  return IntToFloatBits<F16Traits::kSigBits, F16Traits::kExpBits,
++                        F16Traits::kBias, uint16_t>(value, rm);
++}
++
++FpResult<uint32_t> I32ToF32(int32_t value, IeeeRoundingMode rm) {
++  return IntToFloatBits<F32Traits::kSigBits, F32Traits::kExpBits,
++                        F32Traits::kBias, uint32_t>(value, rm);
++}
++FpResult<uint32_t> U32ToF32(uint32_t value, IeeeRoundingMode rm) {
++  return IntToFloatBits<F32Traits::kSigBits, F32Traits::kExpBits,
++                        F32Traits::kBias, uint32_t>(value, rm);
++}
++FpResult<uint32_t> I64ToF32(int64_t value, IeeeRoundingMode rm) {
++  return IntToFloatBits<F32Traits::kSigBits, F32Traits::kExpBits,
++                        F32Traits::kBias, uint32_t>(value, rm);
++}
++FpResult<uint32_t> U64ToF32(uint64_t value, IeeeRoundingMode rm) {
++  return IntToFloatBits<F32Traits::kSigBits, F32Traits::kExpBits,
++                        F32Traits::kBias, uint32_t>(value, rm);
++}
++
++FpResult<uint64_t> I32ToF64(int32_t value, IeeeRoundingMode rm) {
++  return IntToFloatBits<kF64SigBits, kF64ExpBits, kF64Bias, uint64_t>(value,
++                                                                      rm);
++}
++FpResult<uint64_t> U32ToF64(uint32_t value, IeeeRoundingMode rm) {
++  return IntToFloatBits<kF64SigBits, kF64ExpBits, kF64Bias, uint64_t>(value,
++                                                                      rm);
++}
++FpResult<uint64_t> I64ToF64(int64_t value, IeeeRoundingMode rm) {
++  return IntToFloatBits<kF64SigBits, kF64ExpBits, kF64Bias, uint64_t>(value,
++                                                                      rm);
++}
++FpResult<uint64_t> U64ToF64(uint64_t value, IeeeRoundingMode rm) {
++  return IntToFloatBits<kF64SigBits, kF64ExpBits, kF64Bias, uint64_t>(value,
++                                                                      rm);
++}
++
++}  // namespace generic
++}  // namespace sim
++}  // namespace mpact
+diff --git a/mpact/sim/generic/fp_helpers.h b/mpact/sim/generic/fp_helpers.h
+new file mode 100644
+index 0000000..67f4d74
+--- /dev/null
++++ b/mpact/sim/generic/fp_helpers.h
+@@ -0,0 +1,229 @@
++// Copyright 2026 Google LLC
++//
++// Licensed under the Apache License, Version 2.0 (the "License");
++// you may not use this file except in compliance with the License.
++// You may obtain a copy of the License at
++//
++//     https://www.apache.org/licenses/LICENSE-2.0
++//
++// Unless required by applicable law or agreed to in writing, software
++// distributed under the License is distributed on an "AS IS" BASIS,
++// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++// See the License for the specific language governing permissions and
++// limitations under the License.
++
++#ifndef MPACT_SIM_GENERIC_FP_HELPERS_H_
++#define MPACT_SIM_GENERIC_FP_HELPERS_H_
++
++#include <cstdint>
++
++#include "absl/types/span.h"
++
++namespace mpact {
++namespace sim {
++namespace generic {
++
++// Out-of-line IEEE-754 binary16, BFloat16, binary32, and binary64 scalar and
++// batched vector arithmetic helpers returning canonical quiet NaNs and
++// exception flags (`kIeee*`).
++//
++// Compilation invariant: all definitions must stay out-of-line in
++// `fp_helpers.cc` (compiled with `-ffp-model=strict`). Moving definitions into
++// headers would allow non-strict caller translation units to contract, fold,
++// or hoist FPU operations across rounding-mode or flag boundaries.
++//
++// Entry points exchange integer bit patterns (`uint16_t`, `uint32_t`,
++// `uint64_t`) rather than `float` or `double` by value so signaling NaNs are
++// never implicitly quieted across ABI register copies.
++
++// Specifies IEEE-754 rounding modes for arithmetic and conversion helpers.
++// `kRoundToOdd` implements IEEE round-to-odd only for `F16`, `Bf16`, and `F32`
++// arithmetic and float-narrowing conversions (`F32ToF16`, `F64ToF16`,
++// `F64ToF32`, `F32ToBf16`); callers must not pass it to `F64` arithmetic or
++// integer conversions.
++enum class IeeeRoundingMode : uint32_t {
++  kRoundToNearestEven = 0,
++  kRoundTowardsZero = 1,
++  kRoundDown = 2,
++  kRoundUp = 3,
++  kRoundToNearestTiesToMax = 4,
++  kRoundToOdd = 5,
++};
++
++// Bitmasks representing IEEE-754 exception flags accumulated in
++// `FpResult::fflags` and returned by `*Batch` operations (tininess is detected
++// after rounding).
++inline constexpr uint32_t kIeeeInexact = 1u << 0;
++inline constexpr uint32_t kIeeeUnderflow = 1u << 1;
++inline constexpr uint32_t kIeeeOverflow = 1u << 2;
++inline constexpr uint32_t kIeeeDivByZero = 1u << 3;
++inline constexpr uint32_t kIeeeInvalidOp = 1u << 4;
++
++// Holds the encoded scalar result or converted value (`value`) together with
++// accumulated IEEE-754 exception flags (`fflags`, bitwise-OR of `kIeee*`).
++template <typename T>
++struct [[nodiscard]] FpResult {
++  T value{};
++  uint32_t fflags = 0;
++};
++
++// Computes IEEE binary16 (FP16) arithmetic on encoded inputs (`lhs`, `rhs`,
++// `addend`, `value`) rounded under `rm`, with canonical quiet NaNs and
++// after-rounding tininess. `F16MulAdd` computes `(lhs * rhs) + addend` with a
++// single rounding. Supports `kRoundToOdd`.
++FpResult<uint16_t> F16Add(uint16_t lhs, uint16_t rhs, IeeeRoundingMode rm);
++FpResult<uint16_t> F16Sub(uint16_t lhs, uint16_t rhs, IeeeRoundingMode rm);
++FpResult<uint16_t> F16Mul(uint16_t lhs, uint16_t rhs, IeeeRoundingMode rm);
++FpResult<uint16_t> F16Div(uint16_t lhs, uint16_t rhs, IeeeRoundingMode rm);
++FpResult<uint16_t> F16Sqrt(uint16_t value, IeeeRoundingMode rm);
++FpResult<uint16_t> F16MulAdd(uint16_t lhs, uint16_t rhs, uint16_t addend,
++                             IeeeRoundingMode rm);
++
++// Computes BFloat16 arithmetic on encoded inputs (`lhs`, `rhs`, `addend`)
++// rounded under `rm`, with canonical quiet NaNs and after-rounding tininess.
++// `Bf16MulAdd` computes `(lhs * rhs) + addend` with a single rounding.
++// Supports `kRoundToOdd`.
++FpResult<uint16_t> Bf16Add(uint16_t lhs, uint16_t rhs, IeeeRoundingMode rm);
++FpResult<uint16_t> Bf16Sub(uint16_t lhs, uint16_t rhs, IeeeRoundingMode rm);
++FpResult<uint16_t> Bf16Mul(uint16_t lhs, uint16_t rhs, IeeeRoundingMode rm);
++FpResult<uint16_t> Bf16MulAdd(uint16_t lhs, uint16_t rhs, uint16_t addend,
++                              IeeeRoundingMode rm);
++
++// Computes IEEE binary32 (FP32) arithmetic on encoded inputs (`lhs`, `rhs`,
++// `addend`, `value`) rounded under `rm`, with canonical quiet NaNs and
++// after-rounding tininess. `F32MulAdd` computes `(lhs * rhs) + addend` with
++// a single rounding. Supports `kRoundToOdd`.
++FpResult<uint32_t> F32Add(uint32_t lhs, uint32_t rhs, IeeeRoundingMode rm);
++FpResult<uint32_t> F32Sub(uint32_t lhs, uint32_t rhs, IeeeRoundingMode rm);
++FpResult<uint32_t> F32Mul(uint32_t lhs, uint32_t rhs, IeeeRoundingMode rm);
++FpResult<uint32_t> F32Div(uint32_t lhs, uint32_t rhs, IeeeRoundingMode rm);
++FpResult<uint32_t> F32Sqrt(uint32_t value, IeeeRoundingMode rm);
++FpResult<uint32_t> F32MulAdd(uint32_t lhs, uint32_t rhs, uint32_t addend,
++                             IeeeRoundingMode rm);
++
++// Computes IEEE binary64 (FP64) arithmetic on encoded inputs (`lhs`, `rhs`,
++// `addend`, `value`) rounded under `rm`, with canonical quiet NaNs and
++// after-rounding tininess. `F64MulAdd` computes `(lhs * rhs) + addend` with
++// a single rounding. `kRoundToOdd` is unsupported for binary64 operations.
++FpResult<uint64_t> F64Add(uint64_t lhs, uint64_t rhs, IeeeRoundingMode rm);
++FpResult<uint64_t> F64Sub(uint64_t lhs, uint64_t rhs, IeeeRoundingMode rm);
++FpResult<uint64_t> F64Mul(uint64_t lhs, uint64_t rhs, IeeeRoundingMode rm);
++FpResult<uint64_t> F64Div(uint64_t lhs, uint64_t rhs, IeeeRoundingMode rm);
++FpResult<uint64_t> F64Sqrt(uint64_t value, IeeeRoundingMode rm);
++FpResult<uint64_t> F64MulAdd(uint64_t lhs, uint64_t rhs, uint64_t addend,
++                             IeeeRoundingMode rm);
++
++// Converts encoded IEEE-754 floating-point `value` between storage formats.
++// Widening conversions are exact, preserve infinities and signed zeros, and
++// canonicalize NaNs (raising `kIeeeInvalidOp` on signaling NaNs); narrowing
++// conversions round under `rm` (supporting `kRoundToOdd`) and detect
++// after-rounding tininess.
++FpResult<uint32_t> F16ToF32(uint16_t value);
++FpResult<uint64_t> F16ToF64(uint16_t value);
++FpResult<uint16_t> F32ToF16(uint32_t value, IeeeRoundingMode rm);
++FpResult<uint16_t> F64ToF16(uint64_t value, IeeeRoundingMode rm);
++FpResult<uint64_t> F32ToF64(uint32_t value);
++FpResult<uint32_t> F64ToF32(uint64_t value, IeeeRoundingMode rm);
++FpResult<uint32_t> Bf16ToF32(uint16_t value);
++FpResult<uint16_t> F32ToBf16(uint32_t value, IeeeRoundingMode rm);
++
++// Converts encoded IEEE-754 `value` to a signed or unsigned integer rounded
++// under `rm`. Infinities, NaNs, and rounded magnitudes outside the destination
++// type's range saturate (`min()`/`max()` for signed; `0`/`max()` for
++// unsigned, with NaNs saturating to `max()`) and raise `kIeeeInvalidOp`.
++// Negative values in `(-1, 0)` converted to unsigned integers yield `0` with
++// `kIeeeInexact` if rounded toward zero, or raise `kIeeeInvalidOp` if rounded
++// to `-1`.
++FpResult<int32_t> F16ToI32(uint16_t value, IeeeRoundingMode rm);
++FpResult<uint32_t> F16ToU32(uint16_t value, IeeeRoundingMode rm);
++FpResult<int64_t> F16ToI64(uint16_t value, IeeeRoundingMode rm);
++FpResult<uint64_t> F16ToU64(uint16_t value, IeeeRoundingMode rm);
++
++FpResult<int32_t> F32ToI32(uint32_t value, IeeeRoundingMode rm);
++FpResult<uint32_t> F32ToU32(uint32_t value, IeeeRoundingMode rm);
++FpResult<int64_t> F32ToI64(uint32_t value, IeeeRoundingMode rm);
++FpResult<uint64_t> F32ToU64(uint32_t value, IeeeRoundingMode rm);
++
++FpResult<int32_t> F64ToI32(uint64_t value, IeeeRoundingMode rm);
++FpResult<uint32_t> F64ToU32(uint64_t value, IeeeRoundingMode rm);
++FpResult<int64_t> F64ToI64(uint64_t value, IeeeRoundingMode rm);
++FpResult<uint64_t> F64ToU64(uint64_t value, IeeeRoundingMode rm);
++
++// Converts integer `value` to an encoded IEEE-754 bit pattern rounded under
++// `rm`, returning `FpResult` with `kIeeeOverflow` and/or `kIeeeInexact` if
++// out of finite range or not exactly representable.
++FpResult<uint16_t> I32ToF16(int32_t value, IeeeRoundingMode rm);
++FpResult<uint16_t> U32ToF16(uint32_t value, IeeeRoundingMode rm);
++FpResult<uint16_t> I64ToF16(int64_t value, IeeeRoundingMode rm);
++FpResult<uint16_t> U64ToF16(uint64_t value, IeeeRoundingMode rm);
++
++FpResult<uint32_t> I32ToF32(int32_t value, IeeeRoundingMode rm);
++FpResult<uint32_t> U32ToF32(uint32_t value, IeeeRoundingMode rm);
++FpResult<uint32_t> I64ToF32(int64_t value, IeeeRoundingMode rm);
++FpResult<uint32_t> U64ToF32(uint64_t value, IeeeRoundingMode rm);
++
++FpResult<uint64_t> I32ToF64(int32_t value, IeeeRoundingMode rm);
++FpResult<uint64_t> U32ToF64(uint32_t value, IeeeRoundingMode rm);
++FpResult<uint64_t> I64ToF64(int64_t value, IeeeRoundingMode rm);
++FpResult<uint64_t> U64ToF64(uint64_t value, IeeeRoundingMode rm);
++
++// Applies IEEE binary32/binary64 arithmetic element-wise across `lhs` and `rhs`
++// (plus `addend` for `*MulAddBatch`, or `src` for `*SqrtBatch`), rounded
++// under `rm`, writing results into `out` and returning the bitwise-OR of all
++// per-element `kIeee*` exception flags. Processes `min` element count across
++// inputs and `out`, leaving any trailing elements of `out` unchanged.
++[[nodiscard]] uint32_t F32AddBatch(absl::Span<const uint32_t> lhs,
++                                   absl::Span<const uint32_t> rhs,
++                                   IeeeRoundingMode rm,
++                                   absl::Span<uint32_t> out);
++[[nodiscard]] uint32_t F32SubBatch(absl::Span<const uint32_t> lhs,
++                                   absl::Span<const uint32_t> rhs,
++                                   IeeeRoundingMode rm,
++                                   absl::Span<uint32_t> out);
++[[nodiscard]] uint32_t F32MulBatch(absl::Span<const uint32_t> lhs,
++                                   absl::Span<const uint32_t> rhs,
++                                   IeeeRoundingMode rm,
++                                   absl::Span<uint32_t> out);
++[[nodiscard]] uint32_t F32DivBatch(absl::Span<const uint32_t> lhs,
++                                   absl::Span<const uint32_t> rhs,
++                                   IeeeRoundingMode rm,
++                                   absl::Span<uint32_t> out);
++[[nodiscard]] uint32_t F32SqrtBatch(absl::Span<const uint32_t> src,
++                                    IeeeRoundingMode rm,
++                                    absl::Span<uint32_t> out);
++[[nodiscard]] uint32_t F32MulAddBatch(absl::Span<const uint32_t> lhs,
++                                      absl::Span<const uint32_t> rhs,
++                                      absl::Span<const uint32_t> addend,
++                                      IeeeRoundingMode rm,
++                                      absl::Span<uint32_t> out);
++
++[[nodiscard]] uint32_t F64AddBatch(absl::Span<const uint64_t> lhs,
++                                   absl::Span<const uint64_t> rhs,
++                                   IeeeRoundingMode rm,
++                                   absl::Span<uint64_t> out);
++[[nodiscard]] uint32_t F64SubBatch(absl::Span<const uint64_t> lhs,
++                                   absl::Span<const uint64_t> rhs,
++                                   IeeeRoundingMode rm,
++                                   absl::Span<uint64_t> out);
++[[nodiscard]] uint32_t F64MulBatch(absl::Span<const uint64_t> lhs,
++                                   absl::Span<const uint64_t> rhs,
++                                   IeeeRoundingMode rm,
++                                   absl::Span<uint64_t> out);
++[[nodiscard]] uint32_t F64DivBatch(absl::Span<const uint64_t> lhs,
++                                   absl::Span<const uint64_t> rhs,
++                                   IeeeRoundingMode rm,
++                                   absl::Span<uint64_t> out);
++[[nodiscard]] uint32_t F64SqrtBatch(absl::Span<const uint64_t> src,
++                                    IeeeRoundingMode rm,
++                                    absl::Span<uint64_t> out);
++[[nodiscard]] uint32_t F64MulAddBatch(absl::Span<const uint64_t> lhs,
++                                      absl::Span<const uint64_t> rhs,
++                                      absl::Span<const uint64_t> addend,
++                                      IeeeRoundingMode rm,
++                                      absl::Span<uint64_t> out);
++
++}  // namespace generic
++}  // namespace sim
++}  // namespace mpact
++
++#endif  // MPACT_SIM_GENERIC_FP_HELPERS_H_
+diff --git a/mpact/sim/generic/fp_host_env.h b/mpact/sim/generic/fp_host_env.h
+new file mode 100644
+index 0000000..f32df14
+--- /dev/null
++++ b/mpact/sim/generic/fp_host_env.h
+@@ -0,0 +1,94 @@
++// Copyright 2026 Google LLC
++//
++// Licensed under the Apache License, Version 2.0 (the "License");
++// you may not use this file except in compliance with the License.
++// You may obtain a copy of the License at
++//
++//     https://www.apache.org/licenses/LICENSE-2.0
++//
++// Unless required by applicable law or agreed to in writing, software
++// distributed under the License is distributed on an "AS IS" BASIS,
++// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++// See the License for the specific language governing permissions and
++// limitations under the License.
++
++#ifndef MPACT_SIM_GENERIC_FP_HOST_ENV_H_
++#define MPACT_SIM_GENERIC_FP_HOST_ENV_H_
++
++#include <cstdint>
++
++namespace mpact {
++namespace sim {
++namespace generic {
++
++// Host FPU environment primitives selected per target architecture in `BUILD`.
++//
++// Compilation invariant: all implementations must remain out-of-line in `.cc`
++// translation units compiled with `-ffp-model=strict`. They manage runtime FPU
++// control registers and hardware square-root ordering constraints that callers
++// compiled without strict FP semantics must not inline or hoist across FPU
++// state transitions.
++
++// Temporarily sets the calling thread's host FPU control state to IEEE-754
++// round-to-nearest-even with all FP exception traps masked and FTZ/DAZ/AH
++// disabled, restoring the prior state on destruction if modified. Scopes may be
++// nested within a thread; instances must remain on the thread where created.
++class ScopedHostFpuNearEven {
++ public:
++  ScopedHostFpuNearEven();
++  ScopedHostFpuNearEven(const ScopedHostFpuNearEven&) = delete;
++  ScopedHostFpuNearEven& operator=(const ScopedHostFpuNearEven&) = delete;
++  ~ScopedHostFpuNearEven();
++
++ private:
++  // Backend-encoded prior FPU control state; valid only when `modified_` is
++  // true.
++  uint64_t saved_state_ = 0;
++  // True if construction modified the host FPU control state.
++  bool modified_ = false;
++};
++
++// Stores the round-to-nearest-even product `prod` of `a * b` and its exact
++// rounding residual `err` (`a * b == prod + err`).
++struct [[nodiscard]] TwoProdResult {
++  double prod = 0.0;
++  double err = 0.0;
++};
++
++// Returns the hardware IEEE-754 `double` square root of non-negative `x`,
++// ordered so the compiler cannot hoist or CSE it across `ScopedHostFpuNearEven`
++// FPU control-register transitions.
++[[nodiscard]] double HwSqrt(double x);
++
++// Computes exact Error-Free Transformation `a * b = prod + err` under an
++// active `ScopedHostFpuNearEven` scope for normal `a` and `b` with exponents in
++// `[-900, 995]` whose product magnitude `|a * b|` is at least `2^-900`.
++TwoProdResult TwoProd(double a, double b);
++
++// Switches the calling thread's host FPU rounding mode to round-toward-
++// negative-infinity (`FE_DOWNWARD`) for tests and restores the prior mode on
++// destruction.
++class ScopedCallerRoundDownForTesting {
++ public:
++  ScopedCallerRoundDownForTesting();
++  ScopedCallerRoundDownForTesting(const ScopedCallerRoundDownForTesting&) =
++      delete;
++  ScopedCallerRoundDownForTesting& operator=(
++      const ScopedCallerRoundDownForTesting&) = delete;
++  ~ScopedCallerRoundDownForTesting();
++
++ private:
++  // Backend-encoded prior rounding/control state, or an all-ones sentinel on
++  // portable hosts if reading the initial rounding mode failed.
++  uint64_t saved_state_ = 0;
++};
++
++// Returns true when the active host FPU rounding mode is round-toward-negative-
++// infinity (`FE_DOWNWARD`).
++[[nodiscard]] bool IsHostRoundDownForTesting();
++
++}  // namespace generic
++}  // namespace sim
++}  // namespace mpact
++
++#endif  // MPACT_SIM_GENERIC_FP_HOST_ENV_H_
+diff --git a/mpact/sim/generic/fp_host_env_arm.cc b/mpact/sim/generic/fp_host_env_arm.cc
+new file mode 100644
+index 0000000..a51e8bd
+--- /dev/null
++++ b/mpact/sim/generic/fp_host_env_arm.cc
+@@ -0,0 +1,136 @@
++// Copyright 2026 Google LLC
++//
++// Licensed under the Apache License, Version 2.0 (the "License");
++// you may not use this file except in compliance with the License.
++// You may obtain a copy of the License at
++//
++//     https://www.apache.org/licenses/LICENSE-2.0
++//
++// Unless required by applicable law or agreed to in writing, software
++// distributed under the License is distributed on an "AS IS" BASIS,
++// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++// See the License for the specific language governing permissions and
++// limitations under the License.
++
++// clang-format off
++#include "mpact/sim/generic/fp_host_env.h"  // IWYU pragma: associated
++// clang-format on
++
++#include <cstdint>
++
++#include "absl/base/optimization.h"
++
++namespace mpact {
++namespace sim {
++namespace generic {
++namespace {
++
++// Selected on AArch64 via Blaze `select()`. Out-of-line in this
++// `-ffp-model=strict` TU so `mrs`/`msr fpcr` and `fsqrt` are never reordered
++// around FPU state transitions.
++
++// AArch64 FPCR control bit positions and field masks.
++constexpr int kArmFpcrFizBit = 0;
++constexpr int kArmFpcrAhBit = 1;
++constexpr int kArmFpcrNepBit = 2;
++constexpr uint64_t kArmFpcrExceptionEnableMask =
++    0b11111ULL << 8;  // IXE..IOE enables [12:8].
++constexpr int kArmFpcrIdeBit = 15;
++constexpr int kArmFpcrFz16Bit = 19;
++constexpr int kArmFpcrRModeShift = 22;
++constexpr uint64_t kArmFpcrRModeMask = 0b11ULL << kArmFpcrRModeShift;
++constexpr uint64_t kArmFpcrRModeDown =
++    0b10ULL << kArmFpcrRModeShift;  // RMode[23:22]=0b10 (round toward -inf).
++constexpr int kArmFpcrFzBit = 24;
++constexpr int kArmFpcrDnBit = 25;
++
++// Clears DN[25], FZ[24], RMode[23:22], FZ16[19], IDE[15], IXE..IOE[12:8],
++// NEP[2], AH[1], and FIZ[0] while leaving RES0 bit 14 and EBF bit 13 untouched.
++constexpr uint64_t kArmFpcrControlMask =
++    (uint64_t{1} << kArmFpcrDnBit) | (uint64_t{1} << kArmFpcrFzBit) |
++    kArmFpcrRModeMask | (uint64_t{1} << kArmFpcrFz16Bit) |
++    (uint64_t{1} << kArmFpcrIdeBit) | kArmFpcrExceptionEnableMask |
++    (uint64_t{1} << kArmFpcrNepBit) | (uint64_t{1} << kArmFpcrAhBit) |
++    (uint64_t{1} << kArmFpcrFizBit);
++
++// Reads the AArch64 Floating-point Control Register (FPCR), ordered as a
++// compiler memory barrier.
++uint64_t ReadFpcr() {
++  uint64_t fpcr = 0;
++  asm volatile("mrs %0, fpcr" : "=r"(fpcr) : : "memory");
++  return fpcr;
++}
++
++// Writes `fpcr` to the AArch64 Floating-point Control Register (FPCR), ordered
++// as a compiler memory barrier.
++void WriteFpcr(uint64_t fpcr) {
++  asm volatile("msr fpcr, %0" : : "r"(fpcr) : "memory");
++}
++
++}  // namespace
++
++// Google C++ Style Guide discourages `#pragma` extensions, `<cfenv>`, and
++// inline assembly outside isolated portability wrappers due to uneven
++// compiler support. `#pragma STDC FENV_ACCESS ON` is an ISO C99/C++11+
++// standard pragma (Clang-clean under `-ffp-model=strict` here and in OSS
++// Bazel builds) and is scoped strictly to this private backend so the compiler
++// cannot constant-fold, reassociate (`a * b` + `fnmsub` in `TwoProd`), or
++// hoist FP operations across `FPCR` transitions in `ScopedHostFpuNearEven`.
++#pragma STDC FENV_ACCESS ON
++
++ScopedHostFpuNearEven::ScopedHostFpuNearEven() {
++  saved_state_ = ReadFpcr();
++  modified_ = (saved_state_ & kArmFpcrControlMask) != 0;
++  if (ABSL_PREDICT_FALSE(modified_)) {
++    WriteFpcr(saved_state_ & ~kArmFpcrControlMask);
++  }
++}
++
++ScopedHostFpuNearEven::~ScopedHostFpuNearEven() {
++  if (ABSL_PREDICT_FALSE(modified_)) {
++    WriteFpcr(saved_state_);
++  }
++}
++
++// Uses inline `fsqrt` instead of `std::sqrt(x)` because under
++// `-ffp-model=strict`, Clang emits a domain-error fallback branch calling
++// `libm` (`sqrt@PLT`) for `x < 0` even after callers filter out
++// non-positive, `Inf`, and `NaN` inputs. `volatile` and the `"memory"`
++// clobber prevent Clang from treating `fsqrt` as pure math and CSEing or
++// hoisting it across `ScopedHostFpuNearEven` `FPCR` rounding-mode transitions.
++double HwSqrt(double x) {
++  double q = 0.0;
++  asm volatile("fsqrt %d0, %d1" : "=w"(q) : "w"(x) : "memory");
++  return q;
++}
++
++TwoProdResult TwoProd(double a, double b) {
++  const double prod = a * b;
++  double err = 0.0;
++  // ARMv8 hardware `fnmsub` computes `a * b - prod` with single rounding and no
++  // `libm` dependency.
++  asm volatile("fnmsub %d0, %d1, %d2, %d3"
++               : "=w"(err)
++               : "w"(a), "w"(b), "w"(prod)
++               : "memory");
++  return {prod, err};
++}
++
++ScopedCallerRoundDownForTesting::ScopedCallerRoundDownForTesting() {
++  saved_state_ = ReadFpcr();
++  WriteFpcr((saved_state_ & ~kArmFpcrRModeMask) | kArmFpcrRModeDown);
++}
++
++ScopedCallerRoundDownForTesting::~ScopedCallerRoundDownForTesting() {
++  WriteFpcr(saved_state_);
++}
++
++bool IsHostRoundDownForTesting() {
++  return (ReadFpcr() & kArmFpcrRModeMask) == kArmFpcrRModeDown;
++}
++
++#pragma STDC FENV_ACCESS OFF
++
++}  // namespace generic
++}  // namespace sim
++}  // namespace mpact
+diff --git a/mpact/sim/generic/fp_host_env_portable.cc b/mpact/sim/generic/fp_host_env_portable.cc
+new file mode 100644
+index 0000000..895b49b
+--- /dev/null
++++ b/mpact/sim/generic/fp_host_env_portable.cc
+@@ -0,0 +1,105 @@
++// Copyright 2026 Google LLC
++//
++// Licensed under the Apache License, Version 2.0 (the "License");
++// you may not use this file except in compliance with the License.
++// You may obtain a copy of the License at
++//
++//     https://www.apache.org/licenses/LICENSE-2.0
++//
++// Unless required by applicable law or agreed to in writing, software
++// distributed under the License is distributed on an "AS IS" BASIS,
++// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++// See the License for the specific language governing permissions and
++// limitations under the License.
++
++// clang-format off
++#include "mpact/sim/generic/fp_host_env.h"  // IWYU pragma: associated
++// clang-format on
++
++// Needed for portable FPU rounding fallback when x86_64/aarch64 asm backends
++// are not selected.
++#include <cfenv>  // NOLINT(build/c++11)
++#include <cmath>
++#include <cstdint>
++
++namespace mpact {
++namespace sim {
++namespace generic {
++
++// Catch-all portable fallback selected for hosts without a dedicated backend;
++// kept out-of-line in a `-ffp-model=strict` TU with
++// `#pragma STDC FENV_ACCESS ON`.
++
++// Exponent delta floor(53 / 2) + 1 = 27 for Veltkamp-Dekker `double` splitting.
++constexpr int kDekkerSplitExp = 27;
++
++// Sentinel indicating `std::fegetround()` returned a negative failure code.
++constexpr uint64_t kInvalidFpuState = ~uint64_t{0};
++
++// Google C++ Style Guide discourages `#pragma` extensions and `<cfenv>` due to
++// uneven compiler support. `#pragma STDC FENV_ACCESS ON` is an ISO C99/C++11+
++// standard pragma scoped strictly to this private fallback TU (with
++// `-ffp-model=strict`) so the compiler cannot constant-fold, reassociate
++// (`TwoProd` Dekker splitting), or hoist `std::fegetround()`,
++// `std::fesetround()`, or `HwSqrt` across runtime rounding-mode transitions.
++#pragma STDC FENV_ACCESS ON
++
++ScopedHostFpuNearEven::ScopedHostFpuNearEven() {
++  const int current = std::fegetround();
++  modified_ = current >= 0 && current != FE_TONEAREST;
++  if (modified_) {
++    saved_state_ = static_cast<uint64_t>(static_cast<uint32_t>(current));
++    std::fesetround(FE_TONEAREST);
++  }
++}
++
++ScopedHostFpuNearEven::~ScopedHostFpuNearEven() {
++  if (modified_) {
++    std::fesetround(static_cast<int>(static_cast<uint32_t>(saved_state_)));
++  }
++}
++
++double HwSqrt(double x) {
++  // Prevent the optimizer from folding or hoisting `std::sqrt` across changes
++  // to the host rounding environment.
++  volatile double arg = x;
++  volatile double res = std::sqrt(arg);
++  return res;
++}
++
++TwoProdResult TwoProd(double a, double b) {
++  const double prod = a * b;
++  constexpr double kSplit =
++      static_cast<double>((uint64_t{1} << kDekkerSplitExp) + 1);  // 2^27 + 1.
++  const double ca = kSplit * a;
++  const double a_hi = ca - (ca - a);
++  const double a_lo = a - a_hi;
++  const double cb = kSplit * b;
++  const double b_hi = cb - (cb - b);
++  const double b_lo = b - b_hi;
++  const double err =
++      ((a_hi * b_hi - prod) + a_hi * b_lo + a_lo * b_hi) + a_lo * b_lo;
++  return {prod, err};
++}
++
++ScopedCallerRoundDownForTesting::ScopedCallerRoundDownForTesting() {
++  const int current = std::fegetround();
++  saved_state_ = current >= 0
++                     ? static_cast<uint64_t>(static_cast<uint32_t>(current))
++                     : kInvalidFpuState;
++  std::fesetround(FE_DOWNWARD);
++}
++
++ScopedCallerRoundDownForTesting::~ScopedCallerRoundDownForTesting() {
++  if (saved_state_ != kInvalidFpuState) {
++    std::fesetround(static_cast<int>(static_cast<uint32_t>(saved_state_)));
++  }
++}
++
++bool IsHostRoundDownForTesting() { return std::fegetround() == FE_DOWNWARD; }
++
++#pragma STDC FENV_ACCESS OFF
++
++}  // namespace generic
++}  // namespace sim
++}  // namespace mpact
+diff --git a/mpact/sim/generic/fp_host_env_x86.cc b/mpact/sim/generic/fp_host_env_x86.cc
+new file mode 100644
+index 0000000..a9c857f
+--- /dev/null
++++ b/mpact/sim/generic/fp_host_env_x86.cc
+@@ -0,0 +1,149 @@
++// Copyright 2026 Google LLC
++//
++// Licensed under the Apache License, Version 2.0 (the "License");
++// you may not use this file except in compliance with the License.
++// You may obtain a copy of the License at
++//
++//     https://www.apache.org/licenses/LICENSE-2.0
++//
++// Unless required by applicable law or agreed to in writing, software
++// distributed under the License is distributed on an "AS IS" BASIS,
++// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++// See the License for the specific language governing permissions and
++// limitations under the License.
++
++// clang-format off
++#include "mpact/sim/generic/fp_host_env.h"  // IWYU pragma: associated
++// clang-format on
++
++#include <cstdint>
++
++#include "absl/base/optimization.h"
++
++namespace mpact {
++namespace sim {
++namespace generic {
++namespace {
++
++// Selected on x86_64 via Blaze `select()`. Must be compiled with
++// `-ffp-model=strict` so Veltkamp-Dekker splitting is never contracted into
++// FMA even on FMA-capable x86 hosts.
++
++// x86 MXCSR register bit widths and field shifts.
++constexpr int kMxcsrStatusBits = 6;
++constexpr int kMxcsrExceptionMaskShift = 7;
++constexpr int kMxcsrRcShift = 13;
++constexpr int kMxcsrMaxBit = 16;
++
++// MXCSR sticky exception status bits (IE..PE, bits [5:0]).
++constexpr uint32_t kMxcsrStatusMask = (uint32_t{1} << kMxcsrStatusBits) - 1;
++
++// MXCSR rounding control, flush-to-zero, denormals-are-zero, and trap masks.
++constexpr uint32_t kMxcsrControlMask =
++    ((uint32_t{1} << kMxcsrMaxBit) - 1) & ~kMxcsrStatusMask;
++
++// Default near-even rounding with all traps masked (IM..PM, [12:7]) and
++// FTZ/DAZ disabled.
++constexpr uint32_t kMxcsrNearEvenControl = 0b111111u
++                                           << kMxcsrExceptionMaskShift;
++
++// MXCSR rounding-control field bit mask.
++constexpr uint32_t kMxcsrRcMask = 0b11u << kMxcsrRcShift;
++
++// MXCSR rounding-control value for round toward -infinity (RC=01).
++constexpr uint32_t kMxcsrRcDown = 0b01u << kMxcsrRcShift;
++
++// Exponent delta floor(53 / 2) + 1 = 27 for Veltkamp-Dekker `double` splitting.
++constexpr int kDekkerSplitExp = 27;
++
++// Reads the current x86 MXCSR register value, ordered as a compiler memory
++// barrier.
++uint32_t ReadMxcsr() {
++  uint32_t mxcsr = 0;
++  asm volatile("stmxcsr %0" : "=m"(mxcsr) : : "memory");
++  return mxcsr;
++}
++
++// Writes `mxcsr` to the x86 MXCSR control/status register, ordered as a
++// compiler memory barrier.
++void WriteMxcsr(uint32_t mxcsr) {
++  asm volatile("ldmxcsr %0" : : "m"(mxcsr) : "memory");
++}
++
++}  // namespace
++
++// Google C++ Style Guide discourages `#pragma` extensions, `<cfenv>`, and
++// inline assembly outside isolated portability wrappers due to uneven
++// compiler support. `#pragma STDC FENV_ACCESS ON` is an ISO C99/C++11+
++// standard pragma (Clang-clean under `-ffp-model=strict` here and in OSS
++// Bazel builds) and is scoped strictly to this private backend so the compiler
++// cannot constant-fold, reassociate (e.g., Dekker splitting in `TwoProd`), or
++// hoist FP operations across `MXCSR` transitions in `ScopedHostFpuNearEven`.
++#pragma STDC FENV_ACCESS ON
++
++ScopedHostFpuNearEven::ScopedHostFpuNearEven() {
++  const uint32_t mxcsr = ReadMxcsr();
++  saved_state_ = mxcsr;
++  modified_ = (mxcsr & kMxcsrControlMask) != kMxcsrNearEvenControl;
++  if (ABSL_PREDICT_FALSE(modified_)) {
++    WriteMxcsr((mxcsr & kMxcsrStatusMask) | kMxcsrNearEvenControl);
++  }
++}
++
++ScopedHostFpuNearEven::~ScopedHostFpuNearEven() {
++  if (ABSL_PREDICT_FALSE(modified_)) {
++    WriteMxcsr((ReadMxcsr() & kMxcsrStatusMask) |
++               (static_cast<uint32_t>(saved_state_) & ~kMxcsrStatusMask));
++  }
++}
++
++// Uses inline `sqrtsd` instead of `std::sqrt(x)` because under
++// `-ffp-model=strict`, Clang emits a domain-error fallback branch calling
++// `libm` (`sqrt@PLT`) for `x < 0` even after callers filter out
++// non-positive, `Inf`, and `NaN` inputs. `volatile` and the `"memory"`
++// clobber prevent Clang from treating `sqrtsd` as pure math and CSEing or
++// hoisting it across `ScopedHostFpuNearEven` `MXCSR` rounding-mode
++// transitions.
++double HwSqrt(double x) {
++  double q = 0.0;
++  asm volatile("sqrtsd %1, %0" : "=x"(q) : "x"(x) : "memory");
++  return q;
++}
++
++TwoProdResult TwoProd(double a, double b) {
++  const double prod = a * b;
++  // Veltkamp-Dekker 27-bit split is exact without host FMA instructions;
++  // `-ffp-model=strict` prevents FMA contraction when AVX2/FMA is enabled.
++  constexpr double kSplit =
++      static_cast<double>((uint64_t{1} << kDekkerSplitExp) + 1);  // 2^27 + 1.
++  const double ca = kSplit * a;
++  const double a_hi = ca - (ca - a);
++  const double a_lo = a - a_hi;
++  const double cb = kSplit * b;
++  const double b_hi = cb - (cb - b);
++  const double b_lo = b - b_hi;
++  const double err =
++      ((a_hi * b_hi - prod) + a_hi * b_lo + a_lo * b_hi) + a_lo * b_lo;
++  return {prod, err};
++}
++
++ScopedCallerRoundDownForTesting::ScopedCallerRoundDownForTesting() {
++  const uint32_t mxcsr = ReadMxcsr();
++  saved_state_ = mxcsr;
++  WriteMxcsr((mxcsr & ~kMxcsrRcMask) | kMxcsrRcDown);
++}
++
++ScopedCallerRoundDownForTesting::~ScopedCallerRoundDownForTesting() {
++  WriteMxcsr((ReadMxcsr() & kMxcsrStatusMask) |
++             (static_cast<uint32_t>(saved_state_) & ~kMxcsrStatusMask));
++}
++
++bool IsHostRoundDownForTesting() {
++  return (ReadMxcsr() & kMxcsrRcMask) == kMxcsrRcDown;
++}
++
++#pragma STDC FENV_ACCESS OFF
++
++}  // namespace generic
++}  // namespace sim
++}  // namespace mpact
+diff --git a/mpact/sim/generic/test/BUILD b/mpact/sim/generic/test/BUILD
+index 80c6ef7..9226e1a 100644
+--- a/mpact/sim/generic/test/BUILD
++++ b/mpact/sim/generic/test/BUILD
+@@ -352,3 +352,18 @@ cc_test(
+         "@com_google_protobuf//:protobuf",
+     ],
+ )
++
++cc_test(
++    name = "fp_helpers_test",
++    size = "small",
++    srcs = [
++        "fp_helpers_test.cc",
++    ],
++    deps = [
++        "//mpact/sim/generic:fp_helpers",
++        "@abseil-cpp//absl/strings:str_format",
++        "@abseil-cpp//absl/types:span",
++        "@com_google_googletest//:gtest",
++        "@com_google_googletest//:gtest_main",
++    ],
++)
+diff --git a/mpact/sim/generic/test/fp_helpers_test.cc b/mpact/sim/generic/test/fp_helpers_test.cc
+new file mode 100644
+index 0000000..36c4d9c
+--- /dev/null
++++ b/mpact/sim/generic/test/fp_helpers_test.cc
+@@ -0,0 +1,1348 @@
++// Copyright 2026 Google LLC
++//
++// Licensed under the Apache License, Version 2.0 (the "License");
++// you may not use this file except in compliance with the License.
++// You may obtain a copy of the License at
++//
++//     https://www.apache.org/licenses/LICENSE-2.0
++//
++// Unless required by applicable law or agreed to in writing, software
++// distributed under the License is distributed on an "AS IS" BASIS,
++// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++// See the License for the specific language governing permissions and
++// limitations under the License.
++
++// Tests for generic floating-point arithmetic and host rounding helpers.
++
++#include "mpact/sim/generic/fp_helpers.h"
++
++#include <cstdint>
++#include <limits>
++#include <ostream>
++#include <string>
++#include <type_traits>
++
++#include "absl/strings/str_format.h"
++#include "absl/types/span.h"
++#include "googlemock/include/gmock/gmock.h"
++#include "mpact/sim/generic/fp_host_env.h"
++
++namespace {
++
++using ::mpact::sim::generic::Bf16Add;
++using ::mpact::sim::generic::Bf16Mul;
++using ::mpact::sim::generic::Bf16MulAdd;
++using ::mpact::sim::generic::Bf16Sub;
++using ::mpact::sim::generic::F16Add;
++using ::mpact::sim::generic::F16Mul;
++using ::mpact::sim::generic::F16MulAdd;
++using ::mpact::sim::generic::F16ToF64;
++using ::mpact::sim::generic::F16ToI32;
++using ::mpact::sim::generic::F16ToI64;
++using ::mpact::sim::generic::F16ToU32;
++using ::mpact::sim::generic::F16ToU64;
++using ::mpact::sim::generic::F32Add;
++using ::mpact::sim::generic::F32AddBatch;
++using ::mpact::sim::generic::F32MulAdd;
++using ::mpact::sim::generic::F32Sub;
++using ::mpact::sim::generic::F32ToBf16;
++using ::mpact::sim::generic::F32ToF16;
++using ::mpact::sim::generic::F32ToF64;
++using ::mpact::sim::generic::F32ToI32;
++using ::mpact::sim::generic::F32ToI64;
++using ::mpact::sim::generic::F32ToU32;
++using ::mpact::sim::generic::F32ToU64;
++using ::mpact::sim::generic::F64Add;
++using ::mpact::sim::generic::F64Div;
++using ::mpact::sim::generic::F64Mul;
++using ::mpact::sim::generic::F64MulAdd;
++using ::mpact::sim::generic::F64Sqrt;
++using ::mpact::sim::generic::F64ToF32;
++using ::mpact::sim::generic::F64ToI32;
++using ::mpact::sim::generic::F64ToI64;
++using ::mpact::sim::generic::F64ToU32;
++using ::mpact::sim::generic::F64ToU64;
++using ::mpact::sim::generic::FpResult;
++using ::mpact::sim::generic::I32ToF16;
++using ::mpact::sim::generic::I32ToF32;
++using ::mpact::sim::generic::I64ToF16;
++using ::mpact::sim::generic::I64ToF32;
++using ::mpact::sim::generic::IeeeRoundingMode;
++using ::mpact::sim::generic::IsHostRoundDownForTesting;
++using ::mpact::sim::generic::kIeeeDivByZero;
++using ::mpact::sim::generic::kIeeeInexact;
++using ::mpact::sim::generic::kIeeeInvalidOp;
++using ::mpact::sim::generic::kIeeeOverflow;
++using ::mpact::sim::generic::kIeeeUnderflow;
++using ::mpact::sim::generic::ScopedCallerRoundDownForTesting;
++using ::mpact::sim::generic::U32ToF32;
++using ::mpact::sim::generic::U64ToF64;
++
++constexpr uint32_t kNoFlags = 0;
++
++constexpr int32_t kI32Min = std::numeric_limits<int32_t>::min();
++constexpr int32_t kI32Max = std::numeric_limits<int32_t>::max();
++constexpr uint32_t kU32Max = std::numeric_limits<uint32_t>::max();
++constexpr int64_t kI64Min = std::numeric_limits<int64_t>::min();
++constexpr int64_t kI64Max = std::numeric_limits<int64_t>::max();
++constexpr uint64_t kU64Max = std::numeric_limits<uint64_t>::max();
++
++// Smallest int32 >= FP16 overflow threshold (65504 + 16).
++constexpr int32_t kF16OverflowIntInput = 65520;
++constexpr int32_t kF16TwoPow16 = 65536;
++
++// IEEE binary16 (FP16) test bit patterns.
++constexpr uint16_t kF16PosZero = 0x0000u;
++constexpr uint16_t kF16MinSubnormal = 0x0001u;
++constexpr uint16_t kF16TwoPowNeg15 = 0x0200u;
++constexpr uint16_t kF16MaxSubnormal = 0x03ffu;
++constexpr uint16_t kF16MinNormal = 0x0400u;
++constexpr uint16_t kF16OneMinusUlp = 0x3bffu;
++constexpr uint16_t kF16One = 0x3c00u;
++constexpr uint16_t kF16OnePlusUlp = 0x3c01u;
++constexpr uint16_t kF16Two = 0x4000u;
++constexpr uint16_t kF16FourThousandNinetySix = 0x6c00u;
++constexpr uint16_t kF16MaxFinite = 0x7bffu;
++constexpr uint16_t kF16PosInf = 0x7c00u;
++constexpr uint16_t kF16SNaN = 0x7d00u;
++constexpr uint16_t kF16CanonQNaN = 0x7e00u;
++constexpr uint16_t kF16NonCanonQNaN = 0x7e01u;
++constexpr uint16_t kF16NegZero = 0x8000u;
++constexpr uint16_t kF16NegMaxSubnormal = 0x83ffu;
++constexpr uint16_t kF16NegMinNormal = 0x8400u;
++constexpr uint16_t kF16NegOne = 0xbc00u;
++constexpr uint16_t kF16NegTwo = 0xc000u;
++constexpr uint16_t kF16NegFourThousandNinetySix = 0xec00u;
++constexpr uint16_t kF16NegMaxFinite = 0xfbffu;
++constexpr uint16_t kF16NegInf = 0xfc00u;
++
++// BFloat16 test bit patterns.
++constexpr uint16_t kBf16PosZero = 0x0000u;
++constexpr uint16_t kBf16TwoPowNeg127 = 0x0040u;
++constexpr uint16_t kBf16MaxSubnormal = 0x007fu;
++constexpr uint16_t kBf16MinNormal = 0x0080u;
++constexpr uint16_t kBf16OneMinusTwoUlps = 0x3f7eu;
++constexpr uint16_t kBf16OneMinusUlp = 0x3f7fu;
++constexpr uint16_t kBf16One = 0x3f80u;
++constexpr uint16_t kBf16PosInf = 0x7f80u;
++constexpr uint16_t kBf16CanonQNaN = 0x7fc0u;
++constexpr uint16_t kBf16NegZero = 0x8000u;
++constexpr uint16_t kBf16NegMinNormal = 0x8080u;
++constexpr uint16_t kBf16NegInf = 0xff80u;
++
++// IEEE binary32 (FP32) test bit patterns.
++constexpr uint32_t kF32PosZero = 0x0000'0000u;
++constexpr uint32_t kF32TwoPowNeg127 = 0x0040'0000u;
++constexpr uint32_t kF32Bf16TinyCross = 0x007f'a000u;  // 2^-126 - 3 * 2^-136.
++constexpr uint32_t kF32Bf16RoundToNormal = 0x007f'c000u;  // 2^-126 - 2^-135.
++constexpr uint32_t kF32TwoPowNeg60 = 0x2180'0000u;
++constexpr uint32_t kF32TwoPowNeg24 = 0x3380'0000u;
++constexpr uint32_t kF32TwoPowNeg15 = 0x3800'0000u;
++constexpr uint32_t kF32NearF16MinNormal = 0x387f'f000u;
++constexpr uint32_t kF32OneMinusUlp = 0x3f7f'ffffu;
++constexpr uint32_t kF32One = 0x3f80'0000u;
++constexpr uint32_t kF32OnePlusUlp = 0x3f80'0001u;
++constexpr uint32_t kF32MaxFinite = 0x7f7f'ffffu;
++constexpr uint32_t kF32PosInf = 0x7f80'0000u;
++constexpr uint32_t kF32SNaN = 0x7fa0'0000u;
++constexpr uint32_t kF32CanonQNaN = 0x7fc0'0000u;
++constexpr uint32_t kF32NonCanonQNaN = 0x7fc0'0001u;
++constexpr uint32_t kF32NegZero = 0x8000'0000u;
++constexpr uint32_t kF32NegOne = 0xbf80'0000u;
++constexpr uint32_t kF32NegOneMinusUlp = 0xbf80'0001u;
++constexpr uint32_t kF32NegTwo = 0xc000'0000u;
++constexpr uint32_t kF32NegMaxFinite = 0xff7f'ffffu;
++constexpr uint32_t kF32NegInf = 0xff80'0000u;
++
++// IEEE binary64 (FP64) test bit patterns.
++constexpr uint64_t kF64PosZero = uint64_t{0x0000'0000'0000'0000};
++constexpr uint64_t kF64HalfMaxSubnormalMinusUlp =
++    uint64_t{0x0007'ffff'ffff'ffff};
++constexpr uint64_t kF64HalfMaxSubnormal = uint64_t{0x0008'0000'0000'0000};
++constexpr uint64_t kF64MaxSubnormal = uint64_t{0x000f'ffff'ffff'ffff};
++constexpr uint64_t kF64MinNormal = uint64_t{0x0010'0000'0000'0000};
++constexpr uint64_t kF64Exp65Pow2 = uint64_t{0x0410'0000'0000'0000};  // 2^-958.
++constexpr uint64_t kF64Exp65Pow2PlusUlp = uint64_t{0x0410'0000'0000'0001};
++constexpr uint64_t kF64TwoPowNeg950 = uint64_t{0x0490'0000'0000'0000};
++// Largest binary64 with biased exp 128: (2 - 2^-52) * 2^-895.
++constexpr uint64_t kF64Exp128MaxMant = uint64_t{0x080f'ffff'ffff'ffff};
++constexpr uint64_t kF64SqrtExp65 = uint64_t{0x2200'0000'0000'0000};  // 2^-479.
++constexpr uint64_t kF64SqrtExp65PlusUlp = uint64_t{0x2200'0000'0000'0001};
++// Rounded sqrt values for `kF64Exp128MaxMant`: 2^-447 - 2^-500 and 2^-447.
++constexpr uint64_t kF64SqrtExp128MaxRne = uint64_t{0x23ff'ffff'ffff'ffff};
++constexpr uint64_t kF64SqrtExp128MaxRup = uint64_t{0x2400'0000'0000'0000};
++constexpr uint64_t kF64TwoPowNeg126 = uint64_t{0x3810'0000'0000'0000};
++constexpr uint64_t kF64TwoPowNeg60 = uint64_t{0x3c30'0000'0000'0000};
++constexpr uint64_t kF64OneMinusTwoPowMinus52 = uint64_t{0x3fef'ffff'ffff'fffe};
++constexpr uint64_t kF64OneMinusHalfUlp = uint64_t{0x3fef'ffff'ffff'ffff};
++constexpr uint64_t kF64One = uint64_t{0x3ff0'0000'0000'0000};
++constexpr uint64_t kF64OnePlusUlp = uint64_t{0x3ff0'0000'0000'0001};
++// `(4 / 3)` rounded up; `1.5 * kF64TieFactor` is an exact tie at `2.0`.
++constexpr uint64_t kF64TieFactor = uint64_t{0x3ff5'5555'5555'5556};
++constexpr uint64_t kF64OnePointFive = uint64_t{0x3ff8'0000'0000'0000};
++constexpr uint64_t kF64Two = uint64_t{0x4000'0000'0000'0000};
++constexpr uint64_t kF64TwoPlusUlp = uint64_t{0x4000'0000'0000'0001};
++constexpr uint64_t kF64Three = uint64_t{0x4008'0000'0000'0000};
++constexpr uint64_t kF64TwoPow128 = uint64_t{0x47f0'0000'0000'0000};
++constexpr uint64_t kF64PosInf = uint64_t{0x7ff0'0000'0000'0000};
++constexpr uint64_t kF64SNaN = uint64_t{0x7ff4'0000'0000'0000};
++constexpr uint64_t kF64CanonQNaN = uint64_t{0x7ff8'0000'0000'0000};
++constexpr uint64_t kF64NonCanonQNaN = uint64_t{0x7ff8'0000'0000'0001};
++constexpr uint64_t kF64NegZero = uint64_t{0x8000'0000'0000'0000};
++constexpr uint64_t kF64NegMaxSubnormal = uint64_t{0x800f'ffff'ffff'ffff};
++constexpr uint64_t kF64NegTwoPowNeg950 = uint64_t{0x8490'0000'0000'0000};
++constexpr uint64_t kF64NegTwoPowMinus104 = uint64_t{0xb970'0000'0000'0000};
++constexpr uint64_t kF64NegHalf = uint64_t{0xbfe0'0000'0000'0000};
++constexpr uint64_t kF64NegOne = uint64_t{0xbff0'0000'0000'0000};
++constexpr uint64_t kF64NegTwo = uint64_t{0xc000'0000'0000'0000};
++constexpr uint64_t kF64NegTwoPow63 = uint64_t{0xc3e0'0000'0000'0000};
++constexpr uint64_t kF64NegTwoPow128 = uint64_t{0xc7f0'0000'0000'0000};
++constexpr uint64_t kF64NegInf = uint64_t{0xfff0'0000'0000'0000};
++
++// Formats IEEE-754 exception flag bitmask `fflags` for test diagnostics.
++std::string FormatFflags(uint32_t fflags) {
++  if (fflags == kNoFlags) return "none (0x0)";
++  std::string out;
++  auto append_flag = [&](uint32_t mask, const char* name) {
++    if ((fflags & mask) == 0) return;
++    if (!out.empty()) out += '|';
++    out += name;
++  };
++  append_flag(kIeeeInvalidOp, "NV");
++  append_flag(kIeeeDivByZero, "DZ");
++  append_flag(kIeeeOverflow, "OF");
++  append_flag(kIeeeUnderflow, "UF");
++  append_flag(kIeeeInexact, "NX");
++  const uint32_t known = kIeeeInvalidOp | kIeeeDivByZero | kIeeeOverflow |
++                         kIeeeUnderflow | kIeeeInexact;
++  if ((fflags & ~known) != 0) {
++    if (!out.empty()) out += '|';
++    absl::StrAppendFormat(&out, "0x%x", fflags & ~known);
++  }
++  return absl::StrFormat("%s (0x%02x)", out, fflags);
++}
++
++// Formats encoded float bits or integer `value` in hex or decimal for test
++// diagnostics.
++template <typename T>
++std::string FormatFpValue(T value) {
++  if constexpr (std::is_unsigned_v<T>) {
++    if constexpr (sizeof(T) == 2) return absl::StrFormat("0x%04x", value);
++    if constexpr (sizeof(T) == 4) return absl::StrFormat("0x%08x", value);
++    return absl::StrFormat("0x%016x", value);
++  } else {
++    return absl::StrFormat("%d", value);
++  }
++}
++
++// GoogleTest matcher comparing an `FpResult<T>`'s value and `fflags`.
++template <typename T>
++class FpResultMatcher {
++ public:
++  using is_gtest_matcher = void;
++
++  FpResultMatcher(T expected_value, uint32_t expected_fflags)
++      : expected_value_(expected_value), expected_fflags_(expected_fflags) {}
++
++  bool MatchAndExplain(const FpResult<T>& actual, std::ostream* os) const {
++    if (actual.value == expected_value_ && actual.fflags == expected_fflags_) {
++      return true;
++    }
++    if (os != nullptr) {
++      *os << "has value " << FormatFpValue(actual.value) << ", fflags "
++          << FormatFflags(actual.fflags);
++    }
++    return false;
++  }
++
++  void DescribeTo(std::ostream* os) const {
++    *os << "has value " << FormatFpValue(expected_value_) << ", fflags "
++        << FormatFflags(expected_fflags_);
++  }
++
++  void DescribeNegationTo(std::ostream* os) const {
++    *os << "does not have value " << FormatFpValue(expected_value_)
++        << ", fflags " << FormatFflags(expected_fflags_);
++  }
++
++ private:
++  T expected_value_;
++  uint32_t expected_fflags_;
++};
++
++// Matches an `FpResult<T>` with exact `value` and exception flags `fflags`.
++template <typename T>
++testing::Matcher<FpResult<T>> FpResultIs(T value, uint32_t fflags = kNoFlags) {
++  return FpResultMatcher<T>(value, fflags);
++}
++
++TEST(FpHelpersTest, F16MulAfterRoundingTininess) {
++  // 2^-14 * (1 - 2^-11) lies between (2^-14 - 2^-24) and 2^-14: it rounds to
++  // min_normal under RNE/RUP/RMM while remaining tiny in unbounded 11-bit
++  // precision, so all modes raise UF|NX.
++  EXPECT_THAT(F16Mul(kF16MinNormal, kF16OneMinusUlp,
++                     IeeeRoundingMode::kRoundToNearestEven),
++              FpResultIs(kF16MinNormal, kIeeeUnderflow | kIeeeInexact));
++  EXPECT_THAT(F16Mul(kF16MinNormal, kF16OneMinusUlp,
++                     IeeeRoundingMode::kRoundTowardsZero),
++              FpResultIs(kF16MaxSubnormal, kIeeeUnderflow | kIeeeInexact));
++  EXPECT_THAT(F16Mul(kF16MinNormal, kF16OneMinusUlp,
++                     IeeeRoundingMode::kRoundToNearestTiesToMax),
++              FpResultIs(kF16MinNormal, kIeeeUnderflow | kIeeeInexact));
++}
++
++TEST(FpHelpersTest, F32ToF16AfterRoundingTininessBoundary) {
++  // Inputs that round up in magnitude to +/-min_normal even in unbounded
++  // 11-bit precision raise NX without UF.
++  EXPECT_THAT(
++      F32ToF16(kF32NearF16MinNormal, IeeeRoundingMode::kRoundToNearestEven),
++      FpResultIs(kF16MinNormal, kIeeeInexact));
++  EXPECT_THAT(F32ToF16(uint32_t{0xb87f'e800u},  // -(2^-14 - 3 * 2^-27)
++                       IeeeRoundingMode::kRoundDown),
++              FpResultIs(kF16NegMinNormal, kIeeeInexact));
++  EXPECT_THAT(F32ToF16(uint32_t{0x387f'e800u},  // 2^-14 - 3 * 2^-27
++                       IeeeRoundingMode::kRoundUp),
++              FpResultIs(kF16MinNormal, kIeeeInexact));
++}
++
++TEST(FpHelpersTest, Bf16MulAndMulAddAfterRoundingTininess) {
++  // BF16 has emin = -126, 7 fraction bits: 2^-126 * (1 - 2^-8) rounds to
++  // min_normal while staying tiny in unbounded precision (UF|NX).
++  EXPECT_THAT(Bf16Mul(kBf16MinNormal, kBf16OneMinusUlp,
++                      IeeeRoundingMode::kRoundToNearestEven),
++              FpResultIs(kBf16MinNormal, kIeeeUnderflow | kIeeeInexact));
++  EXPECT_THAT(Bf16Mul(kBf16MinNormal, kBf16OneMinusTwoUlps,
++                      IeeeRoundingMode::kRoundToNearestEven),
++              FpResultIs(kBf16MaxSubnormal));
++  EXPECT_THAT(Bf16MulAdd(kBf16MinNormal, kBf16OneMinusUlp, kBf16NegMinNormal,
++                         IeeeRoundingMode::kRoundToNearestEven),
++              FpResultIs(kBf16NegZero, kIeeeUnderflow | kIeeeInexact));
++}
++
++TEST(FpHelpersTest, F32ToBf16AfterRoundingTininessBoundary) {
++  // Unbounded 8-bit rounding below 2^-126 sets UF|NX even when bounded BF16
++  // rounds to min_normal; tying up to 2^-126 in unbounded precision raises NX
++  // only.
++  EXPECT_THAT(
++      F32ToBf16(kF32Bf16TinyCross, IeeeRoundingMode::kRoundToNearestEven),
++      FpResultIs(kBf16MinNormal, kIeeeUnderflow | kIeeeInexact));
++  EXPECT_THAT(
++      F32ToBf16(kF32Bf16RoundToNormal, IeeeRoundingMode::kRoundToNearestEven),
++      FpResultIs(kBf16MinNormal, kIeeeInexact));
++}
++
++TEST(FpHelpersTest, NarrowAddSameSignZerosAndRoundDown) {
++  EXPECT_THAT(F16Add(kF16PosZero, kF16PosZero, IeeeRoundingMode::kRoundDown),
++              FpResultIs(kF16PosZero));
++  EXPECT_THAT(F16Add(kF16NegZero, kF16NegZero, IeeeRoundingMode::kRoundUp),
++              FpResultIs(kF16NegZero));
++  EXPECT_THAT(Bf16Add(kBf16NegZero, kBf16NegZero,
++                      IeeeRoundingMode::kRoundToNearestEven),
++              FpResultIs(kBf16NegZero));
++  EXPECT_THAT(F32Add(kF32NegZero, kF32NegZero, IeeeRoundingMode::kRoundUp),
++              FpResultIs(kF32NegZero));
++  EXPECT_THAT(F16Add(kF16PosZero, kF16NegZero, IeeeRoundingMode::kRoundDown),
++              FpResultIs(kF16NegZero));
++  EXPECT_THAT(Bf16Sub(kBf16PosZero, kBf16PosZero, IeeeRoundingMode::kRoundDown),
++              FpResultIs(kBf16NegZero));
++  EXPECT_THAT(F32Add(kF32NegZero, kF32PosZero, IeeeRoundingMode::kRoundDown),
++              FpResultIs(kF32NegZero));
++}
++
++TEST(FpHelpersTest, NarrowAddOppositeSignZerosArePositiveExceptRoundDown) {
++  EXPECT_THAT(
++      F16Add(kF16PosZero, kF16NegZero, IeeeRoundingMode::kRoundToNearestEven),
++      FpResultIs(kF16PosZero));
++  EXPECT_THAT(
++      F16Add(kF16PosZero, kF16NegZero, IeeeRoundingMode::kRoundTowardsZero),
++      FpResultIs(kF16PosZero));
++  EXPECT_THAT(F16Add(kF16PosZero, kF16NegZero, IeeeRoundingMode::kRoundUp),
++              FpResultIs(kF16PosZero));
++  EXPECT_THAT(F16Add(kF16PosZero, kF16NegZero,
++                     IeeeRoundingMode::kRoundToNearestTiesToMax),
++              FpResultIs(kF16PosZero));
++
++  EXPECT_THAT(Bf16Add(kBf16NegZero, kBf16PosZero,
++                      IeeeRoundingMode::kRoundToNearestEven),
++              FpResultIs(kBf16PosZero));
++  EXPECT_THAT(
++      Bf16Add(kBf16NegZero, kBf16PosZero, IeeeRoundingMode::kRoundTowardsZero),
++      FpResultIs(kBf16PosZero));
++  EXPECT_THAT(Bf16Add(kBf16NegZero, kBf16PosZero, IeeeRoundingMode::kRoundUp),
++              FpResultIs(kBf16PosZero));
++  EXPECT_THAT(Bf16Add(kBf16NegZero, kBf16PosZero,
++                      IeeeRoundingMode::kRoundToNearestTiesToMax),
++              FpResultIs(kBf16PosZero));
++
++  EXPECT_THAT(
++      F32Sub(kF32PosZero, kF32PosZero, IeeeRoundingMode::kRoundToNearestEven),
++      FpResultIs(kF32PosZero));
++  EXPECT_THAT(
++      F32Sub(kF32PosZero, kF32PosZero, IeeeRoundingMode::kRoundTowardsZero),
++      FpResultIs(kF32PosZero));
++  EXPECT_THAT(F32Sub(kF32PosZero, kF32PosZero, IeeeRoundingMode::kRoundUp),
++              FpResultIs(kF32PosZero));
++  EXPECT_THAT(F32Sub(kF32PosZero, kF32PosZero,
++                     IeeeRoundingMode::kRoundToNearestTiesToMax),
++              FpResultIs(kF32PosZero));
++}
++
++TEST(FpHelpersTest, NarrowAddInfinitiesAndCancellation) {
++  EXPECT_THAT(
++      F32Add(kF32PosInf, kF32NegInf, IeeeRoundingMode::kRoundToNearestEven),
++      FpResultIs(kF32CanonQNaN, kIeeeInvalidOp));
++  EXPECT_THAT(
++      Bf16Add(kBf16PosZero, kBf16PosInf, IeeeRoundingMode::kRoundToNearestEven),
++      FpResultIs(kBf16PosInf));
++  EXPECT_THAT(
++      Bf16Add(kBf16PosInf, kBf16NegInf, IeeeRoundingMode::kRoundToNearestEven),
++      FpResultIs(kBf16CanonQNaN, kIeeeInvalidOp));
++  EXPECT_THAT(
++      F32Add(kF32PosInf, kF32PosInf, IeeeRoundingMode::kRoundToNearestEven),
++      FpResultIs(kF32PosInf));
++  EXPECT_THAT(
++      F32Add(kF32PosInf, kF32NegOne, IeeeRoundingMode::kRoundToNearestEven),
++      FpResultIs(kF32PosInf));
++  EXPECT_THAT(
++      F32Add(kF32NegOne, kF32PosInf, IeeeRoundingMode::kRoundToNearestEven),
++      FpResultIs(kF32PosInf));
++  EXPECT_THAT(
++      F16Add(kF16NegInf, kF16NegInf, IeeeRoundingMode::kRoundToNearestEven),
++      FpResultIs(kF16NegInf));
++}
++
++TEST(FpHelpersTest, NarrowAddAsymmetricMagnitudeAndExactSum) {
++  // Test both operand orders to catch non-commutative magnitude-ordering bugs.
++  EXPECT_THAT(F32Add(kF32One, kF32TwoPowNeg60, IeeeRoundingMode::kRoundUp),
++              FpResultIs(kF32OnePlusUlp, kIeeeInexact));
++  EXPECT_THAT(F32Add(kF32TwoPowNeg60, kF32One, IeeeRoundingMode::kRoundUp),
++              FpResultIs(kF32OnePlusUlp, kIeeeInexact));
++  EXPECT_THAT(F32Add(kF32NegOne, kF32NegOne, IeeeRoundingMode::kRoundUp),
++              FpResultIs(kF32NegTwo));
++}
++
++TEST(FpHelpersTest, NarrowAddAndMulNonCanonicalQNaNAndSNaN) {
++  EXPECT_THAT(
++      F16Mul(kF16NonCanonQNaN, kF16One, IeeeRoundingMode::kRoundToNearestEven),
++      FpResultIs(kF16CanonQNaN));
++  EXPECT_THAT(
++      F16Mul(kF16One, kF16NonCanonQNaN, IeeeRoundingMode::kRoundToNearestEven),
++      FpResultIs(kF16CanonQNaN));
++  EXPECT_THAT(F16Mul(kF16SNaN, kF16One, IeeeRoundingMode::kRoundToNearestEven),
++              FpResultIs(kF16CanonQNaN, kIeeeInvalidOp));
++  EXPECT_THAT(F16Mul(kF16One, kF16SNaN, IeeeRoundingMode::kRoundToNearestEven),
++              FpResultIs(kF16CanonQNaN, kIeeeInvalidOp));
++
++  EXPECT_THAT(
++      F32Add(kF32NonCanonQNaN, kF32One, IeeeRoundingMode::kRoundToNearestEven),
++      FpResultIs(kF32CanonQNaN));
++  EXPECT_THAT(
++      F32Add(kF32One, kF32NonCanonQNaN, IeeeRoundingMode::kRoundToNearestEven),
++      FpResultIs(kF32CanonQNaN));
++  EXPECT_THAT(F32Add(kF32SNaN, kF32One, IeeeRoundingMode::kRoundToNearestEven),
++              FpResultIs(kF32CanonQNaN, kIeeeInvalidOp));
++  EXPECT_THAT(F32Add(kF32One, kF32SNaN, IeeeRoundingMode::kRoundToNearestEven),
++              FpResultIs(kF32CanonQNaN, kIeeeInvalidOp));
++}
++
++TEST(FpHelpersTest, NarrowMulAddZeroProductAndAddendSigns) {
++  EXPECT_THAT(
++      F16MulAdd(kF16NegZero, kF16One, kF16NegZero, IeeeRoundingMode::kRoundUp),
++      FpResultIs(kF16NegZero));
++  EXPECT_THAT(Bf16MulAdd(kBf16PosZero, kBf16One, kBf16NegZero,
++                         IeeeRoundingMode::kRoundToNearestEven),
++              FpResultIs(kBf16PosZero));
++  EXPECT_THAT(Bf16MulAdd(kBf16NegZero, kBf16One, kBf16PosZero,
++                         IeeeRoundingMode::kRoundDown),
++              FpResultIs(kBf16NegZero));
++  EXPECT_THAT(F32MulAdd(kF32One, kF32NegZero, kF32PosZero,
++                        IeeeRoundingMode::kRoundToNearestEven),
++              FpResultIs(kF32PosZero));
++  EXPECT_THAT(F32MulAdd(kF32NegOne, kF32NegZero, kF32NegZero,
++                        IeeeRoundingMode::kRoundDown),
++              FpResultIs(kF32NegZero));
++  EXPECT_THAT(F16MulAdd(kF16PosZero, kF16One, kF16NegMaxSubnormal,
++                        IeeeRoundingMode::kRoundToNearestEven),
++              FpResultIs(kF16NegMaxSubnormal));
++}
++
++TEST(FpHelpersTest, NarrowMulAddInfiniteProductAndFiniteAddend) {
++  EXPECT_THAT(F16MulAdd(kF16PosInf, kF16One, kF16PosInf,
++                        IeeeRoundingMode::kRoundToNearestEven),
++              FpResultIs(kF16PosInf));
++  EXPECT_THAT(Bf16MulAdd(kBf16One, kBf16NegInf, kBf16NegInf,
++                         IeeeRoundingMode::kRoundToNearestEven),
++              FpResultIs(kBf16NegInf));
++  EXPECT_THAT(F32MulAdd(kF32PosInf, kF32NegOne, kF32NegInf,
++                        IeeeRoundingMode::kRoundToNearestEven),
++              FpResultIs(kF32NegInf));
++  EXPECT_THAT(F32MulAdd(kF32NegOne, kF32NegInf, kF32PosInf,
++                        IeeeRoundingMode::kRoundToNearestEven),
++              FpResultIs(kF32PosInf));
++  EXPECT_THAT(F16MulAdd(kF16One, kF16PosInf, kF16One,
++                        IeeeRoundingMode::kRoundToNearestEven),
++              FpResultIs(kF16PosInf));
++  EXPECT_THAT(F16MulAdd(kF16NegInf, kF16One, kF16One,
++                        IeeeRoundingMode::kRoundToNearestEven),
++              FpResultIs(kF16NegInf));
++  EXPECT_THAT(Bf16MulAdd(kBf16One, kBf16NegInf, kBf16One,
++                         IeeeRoundingMode::kRoundToNearestEven),
++              FpResultIs(kBf16NegInf));
++  EXPECT_THAT(F32MulAdd(kF32One, kF32NegInf, kF32NegOne,
++                        IeeeRoundingMode::kRoundToNearestEven),
++              FpResultIs(kF32NegInf));
++}
++
++TEST(FpHelpersTest, NarrowMulAddZeroTimesInfAndInfCancellation) {
++  EXPECT_THAT(F16MulAdd(kF16One, kF16NegInf, kF16PosInf,
++                        IeeeRoundingMode::kRoundToNearestEven),
++              FpResultIs(kF16CanonQNaN, kIeeeInvalidOp));
++  EXPECT_THAT(F16MulAdd(kF16PosInf, kF16One, kF16NegInf,
++                        IeeeRoundingMode::kRoundToNearestEven),
++              FpResultIs(kF16CanonQNaN, kIeeeInvalidOp));
++  EXPECT_THAT(F32MulAdd(kF32PosInf, kF32One, kF32NegInf,
++                        IeeeRoundingMode::kRoundToNearestEven),
++              FpResultIs(kF32CanonQNaN, kIeeeInvalidOp));
++  EXPECT_THAT(Bf16MulAdd(kBf16PosZero, kBf16One, kBf16NegInf,
++                         IeeeRoundingMode::kRoundToNearestEven),
++              FpResultIs(kBf16NegInf));
++  EXPECT_THAT(F16MulAdd(kF16PosInf, kF16PosZero, kF16CanonQNaN,
++                        IeeeRoundingMode::kRoundToNearestEven),
++              FpResultIs(kF16CanonQNaN, kIeeeInvalidOp));
++  EXPECT_THAT(F16MulAdd(kF16PosZero, kF16PosInf, kF16One,
++                        IeeeRoundingMode::kRoundToNearestEven),
++              FpResultIs(kF16CanonQNaN, kIeeeInvalidOp));
++  EXPECT_THAT(Bf16MulAdd(kBf16PosInf, kBf16PosZero, kBf16One,
++                         IeeeRoundingMode::kRoundToNearestEven),
++              FpResultIs(kBf16CanonQNaN, kIeeeInvalidOp));
++  EXPECT_THAT(Bf16MulAdd(kBf16PosZero, kBf16PosInf, kBf16One,
++                         IeeeRoundingMode::kRoundToNearestEven),
++              FpResultIs(kBf16CanonQNaN, kIeeeInvalidOp));
++  EXPECT_THAT(F32MulAdd(kF32PosInf, kF32PosZero, kF32One,
++                        IeeeRoundingMode::kRoundToNearestEven),
++              FpResultIs(kF32CanonQNaN, kIeeeInvalidOp));
++  EXPECT_THAT(F32MulAdd(kF32PosZero, kF32PosInf, kF32One,
++                        IeeeRoundingMode::kRoundToNearestEven),
++              FpResultIs(kF32CanonQNaN, kIeeeInvalidOp));
++}
++
++TEST(FpHelpersTest, F64AddSmallDifferenceAndExactCancellation) {
++  EXPECT_THAT(F64Add(kF64TwoPowNeg60, kF64One, IeeeRoundingMode::kRoundUp),
++              FpResultIs(kF64OnePlusUlp, kIeeeInexact));
++  EXPECT_THAT(F64Add(kF64One, kF64TwoPowNeg60, IeeeRoundingMode::kRoundUp),
++              FpResultIs(kF64OnePlusUlp, kIeeeInexact));
++  EXPECT_THAT(F64Add(kF64TwoPowNeg950, kF64TwoPowNeg950,
++                     IeeeRoundingMode::kRoundToNearestEven),
++              FpResultIs(uint64_t{0x04a0'0000'0000'0000}));  // 2^-949
++  EXPECT_THAT(F64Add(kF64MinNormal, kF64HalfMaxSubnormal,
++                     IeeeRoundingMode::kRoundToNearestEven),
++              FpResultIs(uint64_t{0x0018'0000'0000'0000}));  // 1.5 * 2^-1022
++  EXPECT_THAT(F64Add(kF64TwoPowNeg950, kF64NegTwoPowNeg950,
++                     IeeeRoundingMode::kRoundToNearestEven),
++              FpResultIs(kF64PosZero));
++  EXPECT_THAT(F64Add(kF64TwoPowNeg950, kF64NegTwoPowNeg950,
++                     IeeeRoundingMode::kRoundDown),
++              FpResultIs(kF64NegZero));
++  EXPECT_THAT(F64Add(uint64_t{0x0490'0000'0000'0001}, kF64NegTwoPowNeg950,
++                     IeeeRoundingMode::kRoundToNearestEven),
++              FpResultIs(uint64_t{0x0150'0000'0000'0000}));  // 2^-1002
++}
++
++TEST(FpHelpersTest, F64AddDirectedRoundingNearExactValues) {
++  EXPECT_THAT(F64Add(kF64One, kF64TwoPowNeg60,
++                     IeeeRoundingMode::kRoundToNearestTiesToMax),
++              FpResultIs(kF64One, kIeeeInexact));
++  // 1 + 2^-51 - 2^-53 lies halfway toward zero from 1 + 2^-51; RMM keeps it
++  // at 1 + 2^-51.
++  EXPECT_THAT(
++      F64Add(uint64_t{0x3ff0'0000'0000'0002}, uint64_t{0xbca0'0000'0000'0000},
++             IeeeRoundingMode::kRoundToNearestTiesToMax),
++      FpResultIs(uint64_t{0x3ff0'0000'0000'0002}, kIeeeInexact));
++  EXPECT_THAT(F64Add(kF64NegOne, uint64_t{0xbc30'0000'0000'0000},  // -2^-60
++                     IeeeRoundingMode::kRoundDown),
++              FpResultIs(uint64_t{0xbff0'0000'0000'0001}, kIeeeInexact));
++  EXPECT_THAT(
++      F64Add(kF64NegOne, kF64TwoPowNeg60, IeeeRoundingMode::kRoundTowardsZero),
++      FpResultIs(kF64OneMinusHalfUlp | kF64NegZero, kIeeeInexact));
++}
++
++TEST(FpHelpersTest, F64AddLowExponentBinadeSubtractionAndRounding) {
++  constexpr uint64_t kNegTwoPowNeg1004 = uint64_t{0x8130'0000'0000'0000};
++  constexpr uint64_t kTwoPowNeg1004 = uint64_t{0x0130'0000'0000'0000};
++  EXPECT_THAT(F64Add(kF64TwoPowNeg950, kNegTwoPowNeg1004,
++                     IeeeRoundingMode::kRoundTowardsZero),
++              FpResultIs(uint64_t{0x048f'ffff'ffff'ffff},  // 2^-950 - 2^-1003
++                         kIeeeInexact));
++  EXPECT_THAT(F64Add(kF64TwoPowNeg950, kNegTwoPowNeg1004,
++                     IeeeRoundingMode::kRoundToNearestEven),
++              FpResultIs(kF64TwoPowNeg950, kIeeeInexact));
++  EXPECT_THAT(
++      F64Add(kF64TwoPowNeg950, uint64_t{0x8120'0000'0000'0000},  // -2^-1005
++             IeeeRoundingMode::kRoundTowardsZero),
++      FpResultIs(uint64_t{0x048f'ffff'ffff'ffff}, kIeeeInexact));
++  EXPECT_THAT(
++      F64Add(kF64NegTwoPowNeg950, kTwoPowNeg1004,
++             IeeeRoundingMode::kRoundTowardsZero),
++      FpResultIs(uint64_t{0x848f'ffff'ffff'ffff},  // -(2^-950 - 2^-1003)
++                 kIeeeInexact));
++  EXPECT_THAT(
++      F64Add(kF64TwoPowNeg950, kTwoPowNeg1004, IeeeRoundingMode::kRoundUp),
++      FpResultIs(uint64_t{0x0490'0000'0000'0001},  // 2^-950 + 2^-1002
++                 kIeeeInexact));
++  EXPECT_THAT(F64Add(uint64_t{0x0490'0000'0000'0002},  // 2^-950 + 2^-1001
++                     uint64_t{0x8140'0000'0000'0000},  // -2^-1003
++                     IeeeRoundingMode::kRoundTowardsZero),
++              FpResultIs(uint64_t{0x0490'0000'0000'0001}, kIeeeInexact));
++}
++
++TEST(FpHelpersTest, F64AddQNaNAndSNaNPropagation) {
++  EXPECT_THAT(
++      F64Add(kF64CanonQNaN, kF64Two, IeeeRoundingMode::kRoundToNearestEven),
++      FpResultIs(kF64CanonQNaN));
++  EXPECT_THAT(
++      F64Add(kF64Two, kF64NonCanonQNaN, IeeeRoundingMode::kRoundToNearestEven),
++      FpResultIs(kF64CanonQNaN));
++  EXPECT_THAT(
++      F64Add(kF64Two, kF64CanonQNaN, IeeeRoundingMode::kRoundToNearestEven),
++      FpResultIs(kF64CanonQNaN));
++  EXPECT_THAT(F64Add(kF64SNaN, kF64Two, IeeeRoundingMode::kRoundToNearestEven),
++              FpResultIs(kF64CanonQNaN, kIeeeInvalidOp));
++  EXPECT_THAT(F64Add(kF64Two, kF64SNaN, IeeeRoundingMode::kRoundToNearestEven),
++              FpResultIs(kF64CanonQNaN, kIeeeInvalidOp));
++}
++
++TEST(FpHelpersTest, F64MulSpecialZerosInfinitiesAndZeroTimesInf) {
++  EXPECT_THAT(
++      F64Mul(kF64PosZero, kF64NegOne, IeeeRoundingMode::kRoundToNearestEven),
++      FpResultIs(kF64NegZero));
++  EXPECT_THAT(
++      F64Mul(kF64Two, kF64NegZero, IeeeRoundingMode::kRoundToNearestEven),
++      FpResultIs(kF64NegZero));
++  EXPECT_THAT(
++      F64Mul(kF64NegInf, kF64Two, IeeeRoundingMode::kRoundToNearestEven),
++      FpResultIs(kF64NegInf));
++  EXPECT_THAT(
++      F64Mul(kF64Two, kF64PosInf, IeeeRoundingMode::kRoundToNearestEven),
++      FpResultIs(kF64PosInf));
++  EXPECT_THAT(
++      F64Mul(kF64PosInf, kF64NegOne, IeeeRoundingMode::kRoundToNearestEven),
++      FpResultIs(kF64NegInf));
++  EXPECT_THAT(
++      F64Mul(kF64PosZero, kF64PosInf, IeeeRoundingMode::kRoundToNearestEven),
++      FpResultIs(kF64CanonQNaN, kIeeeInvalidOp));
++  EXPECT_THAT(
++      F64Mul(kF64NegInf, kF64PosZero, IeeeRoundingMode::kRoundToNearestEven),
++      FpResultIs(kF64CanonQNaN, kIeeeInvalidOp));
++  EXPECT_THAT(
++      F64Mul(kF64PosInf, kF64PosZero, IeeeRoundingMode::kRoundToNearestEven),
++      FpResultIs(kF64CanonQNaN, kIeeeInvalidOp));
++  EXPECT_THAT(
++      F64Mul(kF64PosZero, kF64NegInf, IeeeRoundingMode::kRoundToNearestEven),
++      FpResultIs(kF64CanonQNaN, kIeeeInvalidOp));
++}
++
++TEST(FpHelpersTest, F64MulQNaNAndSNaNPropagation) {
++  EXPECT_THAT(
++      F64Mul(kF64NonCanonQNaN, kF64Two, IeeeRoundingMode::kRoundToNearestEven),
++      FpResultIs(kF64CanonQNaN));
++  EXPECT_THAT(
++      F64Mul(kF64Two, kF64NonCanonQNaN, IeeeRoundingMode::kRoundToNearestEven),
++      FpResultIs(kF64CanonQNaN));
++  EXPECT_THAT(F64Mul(kF64SNaN, kF64Two, IeeeRoundingMode::kRoundToNearestEven),
++              FpResultIs(kF64CanonQNaN, kIeeeInvalidOp));
++  EXPECT_THAT(F64Mul(kF64Two, kF64SNaN, IeeeRoundingMode::kRoundToNearestEven),
++              FpResultIs(kF64CanonQNaN, kIeeeInvalidOp));
++}
++
++TEST(FpHelpersTest, F64MulTiesScalingAndSubnormals) {
++  // Exercise sub-`-900` exponent normalization without intermediate underflow,
++  // plus a half-ULP midpoint tie under round-to-nearest-ties-to-max.
++  EXPECT_THAT(F64Mul(kF64OnePointFive, kF64TieFactor,
++                     IeeeRoundingMode::kRoundToNearestEven),
++              FpResultIs(kF64Two, kIeeeInexact));
++  EXPECT_THAT(F64Mul(kF64OnePointFive, kF64TieFactor,
++                     IeeeRoundingMode::kRoundToNearestTiesToMax),
++              FpResultIs(kF64TwoPlusUlp, kIeeeInexact));
++  EXPECT_THAT(F64Mul(uint64_t{0x0000'0000'0000'0003},  // 3 * 2^-1074
++                     kF64Two, IeeeRoundingMode::kRoundToNearestEven),
++              FpResultIs(uint64_t{0x0000'0000'0000'0006}));  // 6 * 2^-1074
++  EXPECT_THAT(F64Mul(uint64_t{0x0490'0000'0000'0001},        // 2^-950 + 2^-1002
++                     uint64_t{0x4090'0000'0000'0000},        // 2^10
++                     IeeeRoundingMode::kRoundToNearestEven),
++              FpResultIs(uint64_t{0x0530'0000'0000'0001}));  // 2^-940 + 2^-992
++  EXPECT_THAT(F64Mul(uint64_t{0x8490'0000'0000'0001}, kF64Two,
++                     IeeeRoundingMode::kRoundToNearestEven),
++              FpResultIs(uint64_t{0x84a0'0000'0000'0001}));
++  // (1.5 * 2^-950) * (1 + 3 * 2^-52) = (1.5 + 4.5 * 2^-52) * 2^-950.
++  EXPECT_THAT(
++      F64Mul(uint64_t{0x0498'0000'0000'0000}, uint64_t{0x3ff0'0000'0000'0003},
++             IeeeRoundingMode::kRoundToNearestTiesToMax),
++      FpResultIs(uint64_t{0x0498'0000'0000'0005}, kIeeeInexact));
++}
++
++TEST(FpHelpersTest, F64MulAfterRoundingTininessThreshold) {
++  // Products strictly below 2^-1022 that round to +/-min_normal still raise
++  // UF|NX due to after-rounding tininess; exact (1 + 2^-27)(1 - 2^-27) *
++  // 2^-1022 = 2^-1022 - 2^-1076 rounds to 2^-1022 (NX only) under RNE and to
++  // max_subnormal (UF|NX) under RTZ.
++  constexpr uint64_t kTwoPowNeg511 = uint64_t{0x2000'0000'0000'0000};
++  EXPECT_THAT(F64Mul(uint64_t{0x1fff'ffff'ffff'ffff},  // (1 - 2^-53) * 2^-511
++                     kTwoPowNeg511, IeeeRoundingMode::kRoundToNearestEven),
++              FpResultIs(kF64MinNormal, kIeeeUnderflow | kIeeeInexact));
++  EXPECT_THAT(F64Mul(uint64_t{0x1fff'ffff'ffff'ffff}, kTwoPowNeg511,
++                     IeeeRoundingMode::kRoundUp),
++              FpResultIs(kF64MinNormal, kIeeeUnderflow | kIeeeInexact));
++  EXPECT_THAT(
++      F64Mul(uint64_t{0x9fff'ffff'ffff'ffff},  // -(1 - 2^-53) * 2^-511
++             kTwoPowNeg511, IeeeRoundingMode::kRoundDown),
++      FpResultIs(kF64MinNormal | kF64NegZero, kIeeeUnderflow | kIeeeInexact));
++
++  constexpr uint64_t kAboveHalf = uint64_t{0x2000'0000'0200'0000};
++  constexpr uint64_t kBelowHalf = uint64_t{0x1fff'ffff'fc00'0000};
++  EXPECT_THAT(
++      F64Mul(kAboveHalf, kBelowHalf, IeeeRoundingMode::kRoundToNearestEven),
++      FpResultIs(kF64MinNormal, kIeeeInexact));
++  EXPECT_THAT(
++      F64Mul(kAboveHalf, kBelowHalf, IeeeRoundingMode::kRoundTowardsZero),
++      FpResultIs(kF64MaxSubnormal, kIeeeUnderflow | kIeeeInexact));
++}
++
++TEST(FpHelpersTest, F64MulDeepSubnormalUnderflowAndStickyRounding) {
++  constexpr uint64_t kTwoPowNeg54 = uint64_t{0x3c90'0000'0000'0000};
++  constexpr uint64_t kTwoPowNeg512 = uint64_t{0x1ff0'0000'0000'0000};
++  // (1 + 2^-52)*2^-1000 * (1 + 2^-52)*2^-24 rounds to 2^-1024 + 2^-1074.
++  EXPECT_THAT(
++      F64Mul(uint64_t{0x0170'0000'0000'0001}, uint64_t{0x3e70'0000'0000'0001},
++             IeeeRoundingMode::kRoundToNearestEven),
++      FpResultIs(uint64_t{0x0004'0000'0000'0001},
++                 kIeeeUnderflow | kIeeeInexact));
++  EXPECT_THAT(F64Mul(kF64MinNormal, kTwoPowNeg54,
++                     IeeeRoundingMode::kRoundToNearestTiesToMax),
++              FpResultIs(kF64PosZero, kIeeeUnderflow | kIeeeInexact));
++  EXPECT_THAT(F64Mul(kF64MinNormal, kTwoPowNeg54, IeeeRoundingMode::kRoundUp),
++              FpResultIs(uint64_t{0x0000'0000'0000'0001},  // 2^-1074
++                         kIeeeUnderflow | kIeeeInexact));
++  // (1 + 3*2^-52)*2^-512 * 2^-512 = (1 + 3*2^-52)*2^-1024.
++  EXPECT_THAT(F64Mul(uint64_t{0x1ff0'0000'0000'0003}, kTwoPowNeg512,
++                     IeeeRoundingMode::kRoundToNearestEven),
++              FpResultIs(uint64_t{0x0004'0000'0000'0001},
++                         kIeeeUnderflow | kIeeeInexact));
++  // (1 + 2^-52)*2^-512 * 2^-512 ties halfway between even and odd subnormals.
++  EXPECT_THAT(F64Mul(uint64_t{0x1ff0'0000'0000'0001}, kTwoPowNeg512,
++                     IeeeRoundingMode::kRoundToNearestEven),
++              FpResultIs(uint64_t{0x0004'0000'0000'0000},
++                         kIeeeUnderflow | kIeeeInexact));
++  EXPECT_THAT(F64Mul(uint64_t{0x1ff0'0000'0000'0001}, kTwoPowNeg512,
++                     IeeeRoundingMode::kRoundUp),
++              FpResultIs(uint64_t{0x0004'0000'0000'0001},
++                         kIeeeUnderflow | kIeeeInexact));
++}
++
++TEST(FpHelpersTest, F64DivSpecialZerosAndInfinities) {
++  EXPECT_THAT(
++      F64Div(kF64NegZero, kF64Two, IeeeRoundingMode::kRoundToNearestEven),
++      FpResultIs(kF64NegZero));
++  EXPECT_THAT(
++      F64Div(kF64NegOne, kF64PosInf, IeeeRoundingMode::kRoundToNearestEven),
++      FpResultIs(kF64NegZero));
++  EXPECT_THAT(
++      F64Div(kF64Two, kF64NegInf, IeeeRoundingMode::kRoundToNearestEven),
++      FpResultIs(kF64NegZero));
++  EXPECT_THAT(
++      F64Div(kF64PosInf, kF64Two, IeeeRoundingMode::kRoundToNearestEven),
++      FpResultIs(kF64PosInf));
++  EXPECT_THAT(
++      F64Div(kF64Two, kF64NegZero, IeeeRoundingMode::kRoundToNearestEven),
++      FpResultIs(kF64NegInf, kIeeeDivByZero));
++  EXPECT_THAT(
++      F64Div(kF64PosInf, kF64NegInf, IeeeRoundingMode::kRoundToNearestEven),
++      FpResultIs(kF64CanonQNaN, kIeeeInvalidOp));
++  EXPECT_THAT(
++      F64Div(kF64NegZero, kF64PosZero, IeeeRoundingMode::kRoundToNearestEven),
++      FpResultIs(kF64CanonQNaN, kIeeeInvalidOp));
++  EXPECT_THAT(
++      F64Div(kF64PosZero, kF64NegZero, IeeeRoundingMode::kRoundToNearestEven),
++      FpResultIs(kF64CanonQNaN, kIeeeInvalidOp));
++}
++
++TEST(FpHelpersTest, F64DivQNaNAndSNaNPropagation) {
++  EXPECT_THAT(
++      F64Div(kF64NonCanonQNaN, kF64Two, IeeeRoundingMode::kRoundToNearestEven),
++      FpResultIs(kF64CanonQNaN));
++  EXPECT_THAT(
++      F64Div(kF64Two, kF64NonCanonQNaN, IeeeRoundingMode::kRoundToNearestEven),
++      FpResultIs(kF64CanonQNaN));
++  EXPECT_THAT(F64Div(kF64SNaN, kF64Two, IeeeRoundingMode::kRoundToNearestEven),
++              FpResultIs(kF64CanonQNaN, kIeeeInvalidOp));
++  EXPECT_THAT(F64Div(kF64Two, kF64SNaN, IeeeRoundingMode::kRoundToNearestEven),
++              FpResultIs(kF64CanonQNaN, kIeeeInvalidOp));
++}
++
++TEST(FpHelpersTest, F64DivSubnormalAndOvershootRemainderRounding) {
++  constexpr uint64_t kTwoPowNeg500 = uint64_t{0x20b0'0000'0000'0000};
++  constexpr uint64_t kNegTwoPowNeg500 = uint64_t{0xa0b0'0000'0000'0000};
++  constexpr uint64_t kThreeTwoPow450 = uint64_t{0x5c28'0000'0000'0000};
++  constexpr uint64_t kFiveTwoPow450 = uint64_t{0x5c34'0000'0000'0000};
++  constexpr uint64_t kNegFiveTwoPow450 = uint64_t{0xdc34'0000'0000'0000};
++  EXPECT_THAT(
++      F64Div(kF64MaxSubnormal, kF64Two, IeeeRoundingMode::kRoundToNearestEven),
++      FpResultIs(kF64HalfMaxSubnormal, kIeeeUnderflow | kIeeeInexact));
++  EXPECT_THAT(
++      F64Div(kF64MaxSubnormal, kF64Two, IeeeRoundingMode::kRoundTowardsZero),
++      FpResultIs(kF64HalfMaxSubnormalMinusUlp, kIeeeUnderflow | kIeeeInexact));
++  EXPECT_THAT(F64Div(uint64_t{0x0000'0000'0000'0003},  // 3 * 2^-1074
++                     kF64Three, IeeeRoundingMode::kRoundToNearestEven),
++              FpResultIs(uint64_t{0x0000'0000'0000'0001}));  // 2^-1074
++  // 2^-500 / (3 * 2^450) = (1/3) * 2^-950; test RNE/RUP/RDN rounding of q.
++  EXPECT_THAT(F64Div(kTwoPowNeg500, kThreeTwoPow450,
++                     IeeeRoundingMode::kRoundToNearestEven),
++              FpResultIs(uint64_t{0x0475'5555'5555'5555}, kIeeeInexact));
++  EXPECT_THAT(
++      F64Div(kTwoPowNeg500, kThreeTwoPow450, IeeeRoundingMode::kRoundUp),
++      FpResultIs(uint64_t{0x0475'5555'5555'5556}, kIeeeInexact));
++  EXPECT_THAT(
++      F64Div(kNegTwoPowNeg500, kThreeTwoPow450, IeeeRoundingMode::kRoundDown),
++      FpResultIs(uint64_t{0x8475'5555'5555'5556}, kIeeeInexact));
++  // 2^-500 / (5 * 2^450) = (1/5) * 2^-950 = 0x0469'9999'9999'9999.999...
++  EXPECT_THAT(
++      F64Div(kTwoPowNeg500, kFiveTwoPow450, IeeeRoundingMode::kRoundDown),
++      FpResultIs(uint64_t{0x0469'9999'9999'9999}, kIeeeInexact));
++  EXPECT_THAT(
++      F64Div(kNegTwoPowNeg500, kNegFiveTwoPow450, IeeeRoundingMode::kRoundDown),
++      FpResultIs(uint64_t{0x0469'9999'9999'9999}, kIeeeInexact));
++}
++
++TEST(FpHelpersTest, F64SqrtSpecialValuesAndNaNs) {
++  EXPECT_THAT(F64Sqrt(kF64NegZero, IeeeRoundingMode::kRoundToNearestEven),
++              FpResultIs(kF64NegZero));
++  EXPECT_THAT(F64Sqrt(kF64PosInf, IeeeRoundingMode::kRoundToNearestEven),
++              FpResultIs(kF64PosInf));
++  EXPECT_THAT(F64Sqrt(kF64NegOne, IeeeRoundingMode::kRoundToNearestEven),
++              FpResultIs(kF64CanonQNaN, kIeeeInvalidOp));
++  EXPECT_THAT(F64Sqrt(kF64NegInf, IeeeRoundingMode::kRoundToNearestEven),
++              FpResultIs(kF64CanonQNaN, kIeeeInvalidOp));
++  EXPECT_THAT(F64Sqrt(kF64NonCanonQNaN, IeeeRoundingMode::kRoundToNearestEven),
++              FpResultIs(kF64CanonQNaN));
++  EXPECT_THAT(F64Sqrt(kF64SNaN, IeeeRoundingMode::kRoundToNearestEven),
++              FpResultIs(kF64CanonQNaN, kIeeeInvalidOp));
++}
++
++TEST(FpHelpersTest, F64SqrtLowExponentScalingBoundary) {
++  // Low biased exponents around 65..129 verify scaling across the internal
++  // boundary so very small error remainders are preserved.
++  EXPECT_THAT(F64Sqrt(kF64Exp65Pow2, IeeeRoundingMode::kRoundToNearestEven),
++              FpResultIs(kF64SqrtExp65));
++  EXPECT_THAT(
++      F64Sqrt(kF64Exp65Pow2PlusUlp, IeeeRoundingMode::kRoundToNearestEven),
++      FpResultIs(kF64SqrtExp65, kIeeeInexact));
++  EXPECT_THAT(F64Sqrt(kF64Exp65Pow2PlusUlp, IeeeRoundingMode::kRoundUp),
++              FpResultIs(kF64SqrtExp65PlusUlp, kIeeeInexact));
++  EXPECT_THAT(F64Sqrt(kF64Exp128MaxMant, IeeeRoundingMode::kRoundToNearestEven),
++              FpResultIs(kF64SqrtExp128MaxRne, kIeeeInexact));
++  EXPECT_THAT(F64Sqrt(kF64Exp128MaxMant, IeeeRoundingMode::kRoundUp),
++              FpResultIs(kF64SqrtExp128MaxRup, kIeeeInexact));
++  // (1 + 2^-25 + 3 * 2^-52) * 2^-894 lies just above ((1 + 2^-26 + 0.5*2^-52) *
++  // 2^-447)^2, so its square root rounds up to +2^-52 ULP under RNE.
++  EXPECT_THAT(F64Sqrt(uint64_t{0x0810'0000'0800'0003},
++                      IeeeRoundingMode::kRoundToNearestEven),
++              FpResultIs(uint64_t{0x2400'0000'0400'0001}, kIeeeInexact));
++  EXPECT_THAT(
++      F64Sqrt(uint64_t{0x0810'0000'0800'0003}, IeeeRoundingMode::kRoundDown),
++      FpResultIs(uint64_t{0x2400'0000'0400'0000}, kIeeeInexact));
++}
++
++TEST(FpHelpersTest, F64SqrtLargeExponentAndSubnormalInputs) {
++  EXPECT_THAT(F64Sqrt(uint64_t{0x7e70'0000'0000'0000},  // 2^1000
++                      IeeeRoundingMode::kRoundToNearestEven),
++              FpResultIs(uint64_t{0x5f30'0000'0000'0000}));  // 2^500
++  EXPECT_THAT(
++      F64Sqrt(uint64_t{0x0000'0000'0000'0003},  // 3 * 2^-1074
++              IeeeRoundingMode::kRoundToNearestEven),
++      FpResultIs(uint64_t{0x1e6b'b67a'e858'4caa},  // rounded sqrt(3) * 2^-537
++                 kIeeeInexact));
++  EXPECT_THAT(F64Sqrt(uint64_t{0x7fd0'0000'0000'0000},  // 2^1022
++                      IeeeRoundingMode::kRoundToNearestEven),
++              FpResultIs(uint64_t{0x5fe0'0000'0000'0000}));  // 2^511
++  EXPECT_THAT(F64Sqrt(uint64_t{0x7fd0'0000'0000'0001},       // 2^1022 + 2^970
++                      IeeeRoundingMode::kRoundToNearestEven),
++              FpResultIs(uint64_t{0x5fe0'0000'0000'0000}, kIeeeInexact));
++  EXPECT_THAT(
++      F64Sqrt(uint64_t{0x7fd0'0000'0000'0001}, IeeeRoundingMode::kRoundUp),
++      FpResultIs(uint64_t{0x5fe0'0000'0000'0001},  // 2^511 + 2^459
++                 kIeeeInexact));
++}
++
++TEST(FpHelpersTest, F64MulAddZeroProductAndAddendSigns) {
++  EXPECT_THAT(
++      F64MulAdd(kF64NegZero, kF64Two, kF64NegZero, IeeeRoundingMode::kRoundUp),
++      FpResultIs(kF64NegZero));
++  EXPECT_THAT(
++      F64MulAdd(kF64Two, kF64NegZero, kF64NegZero, IeeeRoundingMode::kRoundUp),
++      FpResultIs(kF64NegZero));
++  EXPECT_THAT(F64MulAdd(kF64NegZero, kF64NegOne, kF64PosZero,
++                        IeeeRoundingMode::kRoundDown),
++              FpResultIs(kF64PosZero));
++  EXPECT_THAT(F64MulAdd(kF64PosZero, kF64OnePointFive, kF64NegZero,
++                        IeeeRoundingMode::kRoundToNearestEven),
++              FpResultIs(kF64PosZero));
++  EXPECT_THAT(F64MulAdd(kF64NegZero, kF64Two, kF64PosZero,
++                        IeeeRoundingMode::kRoundToNearestEven),
++              FpResultIs(kF64PosZero));
++  EXPECT_THAT(F64MulAdd(kF64Two, kF64NegZero, kF64PosZero,
++                        IeeeRoundingMode::kRoundDown),
++              FpResultIs(kF64NegZero));
++  EXPECT_THAT(F64MulAdd(kF64NegZero, kF64Two, kF64NegMaxSubnormal,
++                        IeeeRoundingMode::kRoundToNearestEven),
++              FpResultIs(kF64NegMaxSubnormal));
++}
++
++TEST(FpHelpersTest, F64MulAddInfiniteProductsAndAddends) {
++  EXPECT_THAT(F64MulAdd(kF64PosZero, kF64Two, kF64NegInf,
++                        IeeeRoundingMode::kRoundToNearestEven),
++              FpResultIs(kF64NegInf));
++  EXPECT_THAT(F64MulAdd(kF64NegInf, kF64Two, kF64NegOne,
++                        IeeeRoundingMode::kRoundToNearestEven),
++              FpResultIs(kF64NegInf));
++  EXPECT_THAT(F64MulAdd(kF64NegInf, kF64Two, kF64Two,
++                        IeeeRoundingMode::kRoundToNearestEven),
++              FpResultIs(kF64NegInf));
++  EXPECT_THAT(F64MulAdd(kF64NegOne, kF64PosInf, kF64Two,
++                        IeeeRoundingMode::kRoundToNearestEven),
++              FpResultIs(kF64NegInf));
++  EXPECT_THAT(F64MulAdd(kF64PosInf, kF64NegOne, kF64NegInf,
++                        IeeeRoundingMode::kRoundToNearestEven),
++              FpResultIs(kF64NegInf));
++  EXPECT_THAT(F64MulAdd(kF64NegOne, kF64NegInf, kF64PosInf,
++                        IeeeRoundingMode::kRoundToNearestEven),
++              FpResultIs(kF64PosInf));
++  EXPECT_THAT(F64MulAdd(kF64Two, kF64OnePointFive, kF64PosInf,
++                        IeeeRoundingMode::kRoundTowardsZero),
++              FpResultIs(kF64PosInf));
++  EXPECT_THAT(F64MulAdd(kF64Two, kF64OnePointFive, kF64NegInf,
++                        IeeeRoundingMode::kRoundToNearestEven),
++              FpResultIs(kF64NegInf));
++}
++
++TEST(FpHelpersTest, F64MulAddZeroTimesInfAndInfCancellation) {
++  EXPECT_THAT(F64MulAdd(kF64NegOne, kF64PosInf, kF64PosInf,
++                        IeeeRoundingMode::kRoundToNearestEven),
++              FpResultIs(kF64CanonQNaN, kIeeeInvalidOp));
++  EXPECT_THAT(F64MulAdd(kF64PosZero, kF64PosInf, kF64One,
++                        IeeeRoundingMode::kRoundToNearestEven),
++              FpResultIs(kF64CanonQNaN, kIeeeInvalidOp));
++  EXPECT_THAT(F64MulAdd(kF64PosInf, kF64PosZero, kF64Two,
++                        IeeeRoundingMode::kRoundToNearestEven),
++              FpResultIs(kF64CanonQNaN, kIeeeInvalidOp));
++  EXPECT_THAT(F64MulAdd(kF64PosInf, kF64PosZero, kF64CanonQNaN,
++                        IeeeRoundingMode::kRoundToNearestEven),
++              FpResultIs(kF64CanonQNaN, kIeeeInvalidOp));
++  EXPECT_THAT(F64MulAdd(kF64PosZero, kF64PosInf, kF64CanonQNaN,
++                        IeeeRoundingMode::kRoundToNearestEven),
++              FpResultIs(kF64CanonQNaN, kIeeeInvalidOp));
++  EXPECT_THAT(F64MulAdd(kF64PosInf, kF64Two, kF64NegInf,
++                        IeeeRoundingMode::kRoundToNearestEven),
++              FpResultIs(kF64CanonQNaN, kIeeeInvalidOp));
++}
++
++TEST(FpHelpersTest, F64MulAddQNaNAndSNaNPropagation) {
++  EXPECT_THAT(F64MulAdd(kF64CanonQNaN, kF64Two, kF64Two,
++                        IeeeRoundingMode::kRoundToNearestEven),
++              FpResultIs(kF64CanonQNaN));
++  EXPECT_THAT(F64MulAdd(kF64Two, kF64CanonQNaN, kF64Two,
++                        IeeeRoundingMode::kRoundToNearestEven),
++              FpResultIs(kF64CanonQNaN));
++  EXPECT_THAT(F64MulAdd(kF64Two, kF64Two, kF64CanonQNaN,
++                        IeeeRoundingMode::kRoundToNearestEven),
++              FpResultIs(kF64CanonQNaN));
++  EXPECT_THAT(F64MulAdd(kF64SNaN, kF64Two, kF64Two,
++                        IeeeRoundingMode::kRoundToNearestEven),
++              FpResultIs(kF64CanonQNaN, kIeeeInvalidOp));
++  EXPECT_THAT(F64MulAdd(kF64Two, kF64SNaN, kF64Two,
++                        IeeeRoundingMode::kRoundToNearestEven),
++              FpResultIs(kF64CanonQNaN, kIeeeInvalidOp));
++  EXPECT_THAT(F64MulAdd(kF64Two, kF64OnePointFive, kF64SNaN,
++                        IeeeRoundingMode::kRoundToNearestEven),
++              FpResultIs(kF64CanonQNaN, kIeeeInvalidOp));
++}
++
++TEST(FpHelpersTest, F64MulAddCancellationAndMagnitudeOrdering) {
++  EXPECT_THAT(F64MulAdd(kF64OnePlusUlp, kF64OneMinusTwoPowMinus52, kF64NegOne,
++                        IeeeRoundingMode::kRoundToNearestEven),
++              FpResultIs(kF64NegTwoPowMinus104));
++  EXPECT_THAT(F64MulAdd(kF64OnePointFive, kF64OnePointFive, kF64Two,
++                        IeeeRoundingMode::kRoundToNearestEven),
++              FpResultIs(uint64_t{0x4011'0000'0000'0000}));  // 4.25
++  EXPECT_THAT(F64MulAdd(kF64NegOne, kF64One, kF64Two,
++                        IeeeRoundingMode::kRoundToNearestEven),
++              FpResultIs(kF64One));
++  EXPECT_THAT(F64MulAdd(kF64NegTwo, kF64OnePointFive, kF64One,
++                        IeeeRoundingMode::kRoundToNearestEven),
++              FpResultIs(kF64NegTwo));
++  // (1 + 2^-52)^2 - (1 + 2^-51) = +2^-104.
++  EXPECT_THAT(F64MulAdd(kF64OnePlusUlp, kF64OnePlusUlp,
++                        uint64_t{0xbff0'0000'0000'0002},  // -(1 + 2^-51)
++                        IeeeRoundingMode::kRoundToNearestEven),
++              FpResultIs(uint64_t{0x3970'0000'0000'0000}));  // 2^-104
++  EXPECT_THAT(F64MulAdd(kF64NegTwo, kF64OnePointFive, kF64Three,
++                        IeeeRoundingMode::kRoundToNearestEven),
++              FpResultIs(kF64PosZero));
++  EXPECT_THAT(F64MulAdd(kF64NegTwo, kF64OnePointFive, kF64Three,
++                        IeeeRoundingMode::kRoundDown),
++              FpResultIs(kF64NegZero));
++}
++
++TEST(FpHelpersTest, F64MulAddSubnormalsAndStickyRemainders) {
++  EXPECT_THAT(
++      F64MulAdd(kF64TwoPowNeg60, uint64_t{0x3bc0'0000'0000'0000},  // 2^-67
++                kF64One, IeeeRoundingMode::kRoundUp),
++      FpResultIs(kF64OnePlusUlp, kIeeeInexact));
++  EXPECT_THAT(
++      F64MulAdd(kF64One, kF64One, kF64TwoPowNeg126, IeeeRoundingMode::kRoundUp),
++      FpResultIs(kF64OnePlusUlp, kIeeeInexact));
++  // (1 + 2^-31)*2^-506 * (1 + 2^-31)*2^-507 - (1 + 2^-30)*2^-1013 = 2^-1075,
++  // an exact halfway tie between 0 and min subnormal (2^-1074).
++  EXPECT_THAT(F64MulAdd(uint64_t{0x2050'0000'0020'0000},
++                        uint64_t{0x2040'0000'0020'0000},
++                        uint64_t{0x80a0'0000'0040'0000},
++                        IeeeRoundingMode::kRoundToNearestTiesToMax),
++              FpResultIs(uint64_t{0x0000'0000'0000'0001},  // 2^-1074
++                         kIeeeUnderflow | kIeeeInexact));
++  EXPECT_THAT(F64MulAdd(uint64_t{0x2050'0000'0020'0000},
++                        uint64_t{0x2040'0000'0020'0000},
++                        uint64_t{0x80a0'0000'0040'0000},
++                        IeeeRoundingMode::kRoundToNearestEven),
++              FpResultIs(kF64PosZero, kIeeeUnderflow | kIeeeInexact));
++  EXPECT_THAT(F64MulAdd(kF64HalfMaxSubnormal, kF64Two, kF64PosZero,
++                        IeeeRoundingMode::kRoundToNearestEven),
++              FpResultIs(kF64MinNormal));
++  EXPECT_THAT(
++      F64MulAdd(kF64Two, uint64_t{0x0000'0000'0000'0003},  // 3 * 2^-1074
++                uint64_t{0x0000'0000'0000'0001},           // 2^-1074
++                IeeeRoundingMode::kRoundToNearestEven),
++      FpResultIs(uint64_t{0x0000'0000'0000'0007}));  // 7 * 2^-1074
++  EXPECT_THAT(F64MulAdd(uint64_t{0x0000'0000'0000'0003}, kF64Two,
++                        uint64_t{0x0000'0000'0000'0001},
++                        IeeeRoundingMode::kRoundToNearestEven),
++              FpResultIs(uint64_t{0x0000'0000'0000'0007}));
++  EXPECT_THAT(
++      F64MulAdd(kF64One, kF64One, uint64_t{0xb810'0000'0000'0000},  // -2^-126
++                IeeeRoundingMode::kRoundTowardsZero),
++      FpResultIs(kF64OneMinusHalfUlp, kIeeeInexact));
++  EXPECT_THAT(
++      F64MulAdd(kF64TwoPowNeg60, uint64_t{0xbbd0'0000'0000'0000},  // -2^-66
++                kF64One, IeeeRoundingMode::kRoundTowardsZero),
++      FpResultIs(kF64OneMinusHalfUlp, kIeeeInexact));
++}
++
++TEST(FpHelpersTest, FloatToFloatSignedZeroPreservation) {
++  EXPECT_THAT(F16ToF64(kF16NegZero), FpResultIs(kF64NegZero));
++  EXPECT_THAT(F32ToF64(kF32NegZero), FpResultIs(kF64NegZero));
++  EXPECT_THAT(F32ToF16(kF32PosZero, IeeeRoundingMode::kRoundUp),
++              FpResultIs(kF16PosZero));
++  EXPECT_THAT(F32ToBf16(kF32NegZero, IeeeRoundingMode::kRoundDown),
++              FpResultIs(kBf16NegZero));
++  EXPECT_THAT(F64ToF32(kF64PosZero, IeeeRoundingMode::kRoundUp),
++              FpResultIs(kF32PosZero));
++  EXPECT_THAT(F64ToF32(kF64NegZero, IeeeRoundingMode::kRoundToOdd),
++              FpResultIs(kF32NegZero));
++}
++
++TEST(FpHelpersTest, F32AndF64NarrowingDirectedRounding) {
++  EXPECT_THAT(F32ToF16(kF32NegTwo, IeeeRoundingMode::kRoundDown),
++              FpResultIs(kF16NegTwo));
++  EXPECT_THAT(
++      F32ToF16(uint32_t{0x4000'0000u}, IeeeRoundingMode::kRoundUp),  // 2.0f
++      FpResultIs(kF16Two));
++  EXPECT_THAT(F32ToF16(uint32_t{0x3f80'1000u},  // 1.0f + 2^-11
++                       IeeeRoundingMode::kRoundDown),
++              FpResultIs(kF16One, kIeeeInexact));
++  EXPECT_THAT(F32ToF16(uint32_t{0xbf80'1000u},  // -(1.0f + 2^-11)
++                       IeeeRoundingMode::kRoundUp),
++              FpResultIs(kF16NegOne, kIeeeInexact));
++  EXPECT_THAT(F64ToF32(uint64_t{0xbff0'0000'1000'0000},  // -(1.0 + 2^-24)
++                       IeeeRoundingMode::kRoundDown),
++              FpResultIs(kF32NegOneMinusUlp, kIeeeInexact));
++  EXPECT_THAT(
++      F64ToF32(uint64_t{0xbff0'0000'1000'0000}, IeeeRoundingMode::kRoundUp),
++      FpResultIs(kF32NegOne, kIeeeInexact));
++}
++
++TEST(FpHelpersTest, NarrowRoundToOddStepsAcrossBinary32Boundaries) {
++  // Exact +/-1.0 and odd/even neighbors with tiny opposite-sign offsets must
++  // either truncate inward or preserve oddness cleanly without double-rounding.
++  EXPECT_THAT(F32Add(kF32One, uint32_t{0xa400'0000u},  // -2^-55f
++                     IeeeRoundingMode::kRoundTowardsZero),
++              FpResultIs(kF32OneMinusUlp, kIeeeInexact));
++  EXPECT_THAT(F32Add(kF32NegOne, uint32_t{0x2400'0000u},  // +2^-55f
++                     IeeeRoundingMode::kRoundTowardsZero),
++              FpResultIs(uint32_t{0xbf7f'ffffu},  // -(1.0f - 2^-24)
++                         kIeeeInexact));
++  // (2^-24 + 2^-47) * (1 - 2^-23) + 1.0f rounds down to 1.0f cleanly.
++  EXPECT_THAT(F32MulAdd(uint32_t{0x3380'0001u}, uint32_t{0x3f7f'fffeu}, kF32One,
++                        IeeeRoundingMode::kRoundToNearestEven),
++              FpResultIs(kF32One, kIeeeInexact));
++  EXPECT_THAT(F32MulAdd(uint32_t{0xb380'0001u}, uint32_t{0x3f7f'fffeu},
++                        kF32NegOne, IeeeRoundingMode::kRoundToNearestEven),
++              FpResultIs(kF32NegOne, kIeeeInexact));
++  EXPECT_THAT(F32Add(kF32One, uint32_t{0x257f'fffeu},  // 2^-52 * (1 - 2^-23)
++                     IeeeRoundingMode::kRoundUp),
++              FpResultIs(kF32OnePlusUlp, kIeeeInexact));
++  EXPECT_THAT(
++      F32Add(kF32NegOne, uint32_t{0xa57f'fffeu},  // -2^-52 * (1 - 2^-23)
++             IeeeRoundingMode::kRoundDown),
++      FpResultIs(kF32NegOneMinusUlp, kIeeeInexact));
++}
++
++TEST(FpHelpersTest, NarrowingRoundToOddNormalSubnormalAndOverflow) {
++  EXPECT_THAT(F64ToF32(kF64OnePlusUlp, IeeeRoundingMode::kRoundToOdd),
++              FpResultIs(kF32OnePlusUlp, kIeeeInexact));
++  EXPECT_THAT(F64ToF32(kF64TwoPow128, IeeeRoundingMode::kRoundToOdd),
++              FpResultIs(kF32MaxFinite, kIeeeOverflow | kIeeeInexact));
++  EXPECT_THAT(F64ToF32(kF64NegTwoPow128, IeeeRoundingMode::kRoundToOdd),
++              FpResultIs(kF32NegMaxFinite, kIeeeOverflow | kIeeeInexact));
++  EXPECT_THAT(F64ToF32(uint64_t{0xbff0'0000'0000'0001},  // -(1.0 + 2^-52)
++                       IeeeRoundingMode::kRoundToOdd),
++              FpResultIs(kF32NegOneMinusUlp, kIeeeInexact));
++  EXPECT_THAT(F64ToF32(uint64_t{0x3800'0000'1000'0000},  // 2^-127 + 2^-151
++                       IeeeRoundingMode::kRoundToOdd),
++              FpResultIs(uint32_t{0x0040'0001u},  // 2^-127 + 2^-149
++                         kIeeeUnderflow | kIeeeInexact));
++  // Exact subnormals under `kRoundToOdd` must not set `kIeeeUnderflow`.
++  EXPECT_THAT(F64ToF32(uint64_t{0x3800'0000'0000'0000},  // 2^-127
++                       IeeeRoundingMode::kRoundToOdd),
++              FpResultIs(kF32TwoPowNeg127));
++  EXPECT_THAT(F32ToF16(kF32TwoPowNeg15, IeeeRoundingMode::kRoundToOdd),
++              FpResultIs(kF16TwoPowNeg15));
++  EXPECT_THAT(F32ToBf16(kF32TwoPowNeg127, IeeeRoundingMode::kRoundToOdd),
++              FpResultIs(kBf16TwoPowNeg127));
++}
++
++TEST(FpHelpersTest, FloatToIntTiesToEvenAndTiesToMaxRounding) {
++  EXPECT_THAT(F32ToI32(uint32_t{0x4020'0000u},  // 2.5f
++                       IeeeRoundingMode::kRoundToNearestEven),
++              FpResultIs(2, kIeeeInexact));
++  EXPECT_THAT(F32ToI32(uint32_t{0x4030'0000u},  // 2.75f
++                       IeeeRoundingMode::kRoundToNearestEven),
++              FpResultIs(3, kIeeeInexact));
++  EXPECT_THAT(F32ToI32(uint32_t{0xc020'0000u},  // -2.5f
++                       IeeeRoundingMode::kRoundToNearestEven),
++              FpResultIs(-2, kIeeeInexact));
++  EXPECT_THAT(F32ToI32(uint32_t{0xc030'0000u},  // -2.75f
++                       IeeeRoundingMode::kRoundToNearestEven),
++              FpResultIs(-3, kIeeeInexact));
++  EXPECT_THAT(F32ToI32(uint32_t{0x4010'0000u},  // 2.25f
++                       IeeeRoundingMode::kRoundToNearestTiesToMax),
++              FpResultIs(2, kIeeeInexact));
++  EXPECT_THAT(F32ToI32(uint32_t{0x4030'0000u},  // 2.75f
++                       IeeeRoundingMode::kRoundToNearestTiesToMax),
++              FpResultIs(3, kIeeeInexact));
++}
++
++TEST(FpHelpersTest, FloatToIntDirectedRoundingAndLsbSensitivity) {
++  EXPECT_THAT(F32ToI32(kF32NegTwo, IeeeRoundingMode::kRoundDown),
++              FpResultIs(-2));
++  EXPECT_THAT(
++      F32ToI32(uint32_t{0x4000'0000u}, IeeeRoundingMode::kRoundUp),  // 2.0f
++      FpResultIs(2));
++  EXPECT_THAT(
++      F32ToI32(uint32_t{0x3fc0'0000u}, IeeeRoundingMode::kRoundDown),  // 1.5f
++      FpResultIs(1, kIeeeInexact));
++  EXPECT_THAT(
++      F32ToI32(uint32_t{0xbfc0'0000u}, IeeeRoundingMode::kRoundUp),  // -1.5f
++      FpResultIs(-1, kIeeeInexact));
++  EXPECT_THAT(F16ToI32(kF16OnePlusUlp, IeeeRoundingMode::kRoundUp),
++              FpResultIs(2, kIeeeInexact));
++  EXPECT_THAT(F32ToI32(kF32OnePlusUlp, IeeeRoundingMode::kRoundUp),
++              FpResultIs(2, kIeeeInexact));
++}
++
++TEST(FpHelpersTest, FloatToIntZeroAndSubnormalInputs) {
++  EXPECT_THAT(F16ToI32(kF16MaxSubnormal, IeeeRoundingMode::kRoundUp),
++              FpResultIs(1, kIeeeInexact));
++  EXPECT_THAT(F16ToI32(kF16MaxSubnormal, IeeeRoundingMode::kRoundToNearestEven),
++              FpResultIs(0, kIeeeInexact));
++  EXPECT_THAT(F16ToI32(kF16MinSubnormal, IeeeRoundingMode::kRoundUp),
++              FpResultIs(1, kIeeeInexact));
++  EXPECT_THAT(F32ToI32(kF32PosZero, IeeeRoundingMode::kRoundUp), FpResultIs(0));
++  EXPECT_THAT(F64ToI64(kF64NegZero, IeeeRoundingMode::kRoundDown),
++              FpResultIs(int64_t{0}));
++  EXPECT_THAT(F16ToU32(kF16NegZero, IeeeRoundingMode::kRoundDown),
++              FpResultIs(uint32_t{0}));
++}
++
++TEST(FpHelpersTest, FloatToIntSubHalfFractionalDirectedAndUnsignedSignRules) {
++  constexpr uint32_t kF32NegQuarter = 0xbe80'0000u;
++  constexpr uint32_t kF32PosQuarter = 0x3e80'0000u;
++  constexpr uint64_t kF64NegQuarter = uint64_t{0xbfd0'0000'0000'0000};
++  EXPECT_THAT(F32ToI32(kF32NegQuarter, IeeeRoundingMode::kRoundDown),
++              FpResultIs(-1, kIeeeInexact));
++  EXPECT_THAT(F32ToI32(kF32NegQuarter, IeeeRoundingMode::kRoundUp),
++              FpResultIs(0, kIeeeInexact));
++  EXPECT_THAT(F32ToI32(kF32PosQuarter, IeeeRoundingMode::kRoundTowardsZero),
++              FpResultIs(0, kIeeeInexact));
++  EXPECT_THAT(F32ToI32(kF32PosQuarter, IeeeRoundingMode::kRoundUp),
++              FpResultIs(1, kIeeeInexact));
++  EXPECT_THAT(F32ToU32(kF32NegQuarter, IeeeRoundingMode::kRoundDown),
++              FpResultIs(uint32_t{0}, kIeeeInvalidOp));
++  EXPECT_THAT(F32ToU32(kF32PosQuarter, IeeeRoundingMode::kRoundUp),
++              FpResultIs(uint32_t{1}, kIeeeInexact));
++  EXPECT_THAT(F64ToU64(kF64NegQuarter, IeeeRoundingMode::kRoundDown),
++              FpResultIs(uint64_t{0}, kIeeeInvalidOp));
++  EXPECT_THAT(F64ToU64(kF64NegQuarter, IeeeRoundingMode::kRoundUp),
++              FpResultIs(uint64_t{0}, kIeeeInexact));
++}
++
++TEST(FpHelpersTest, FloatToIntNaNAndInfSaturation) {
++  EXPECT_THAT(F16ToI32(kF16CanonQNaN, IeeeRoundingMode::kRoundToNearestEven),
++              FpResultIs(kI32Max, kIeeeInvalidOp));
++  EXPECT_THAT(F16ToI32(kF16NegInf, IeeeRoundingMode::kRoundToNearestEven),
++              FpResultIs(kI32Min, kIeeeInvalidOp));
++  EXPECT_THAT(F16ToU32(kF16NegInf, IeeeRoundingMode::kRoundToNearestEven),
++              FpResultIs(uint32_t{0}, kIeeeInvalidOp));
++  EXPECT_THAT(F16ToU32(kF16SNaN, IeeeRoundingMode::kRoundToNearestEven),
++              FpResultIs(kU32Max, kIeeeInvalidOp));
++  EXPECT_THAT(F16ToI64(kF16PosInf, IeeeRoundingMode::kRoundToNearestEven),
++              FpResultIs(kI64Max, kIeeeInvalidOp));
++  EXPECT_THAT(F16ToU64(kF16CanonQNaN, IeeeRoundingMode::kRoundToNearestEven),
++              FpResultIs(kU64Max, kIeeeInvalidOp));
++  EXPECT_THAT(F32ToI32(kF32SNaN, IeeeRoundingMode::kRoundToNearestEven),
++              FpResultIs(kI32Max, kIeeeInvalidOp));
++  EXPECT_THAT(F32ToU32(kF32PosInf, IeeeRoundingMode::kRoundToNearestEven),
++              FpResultIs(kU32Max, kIeeeInvalidOp));
++  EXPECT_THAT(F32ToU32(kF32NegInf, IeeeRoundingMode::kRoundToNearestEven),
++              FpResultIs(uint32_t{0}, kIeeeInvalidOp));
++  EXPECT_THAT(F64ToI64(kF64NegInf, IeeeRoundingMode::kRoundToNearestEven),
++              FpResultIs(kI64Min, kIeeeInvalidOp));
++  EXPECT_THAT(F64ToU64(kF64SNaN, IeeeRoundingMode::kRoundToNearestEven),
++              FpResultIs(kU64Max, kIeeeInvalidOp));
++}
++
++TEST(FpHelpersTest, FloatToIntExactShiftsAndNegativeSubUnitUnsigned) {
++  EXPECT_THAT(F16ToI32(kF16FourThousandNinetySix,
++                       IeeeRoundingMode::kRoundToNearestEven),
++              FpResultIs(4096));
++  EXPECT_THAT(F32ToI64(uint32_t{0x4e80'0000u},  // 2^30
++                       IeeeRoundingMode::kRoundToNearestEven),
++              FpResultIs(int64_t{1} << 30));
++  EXPECT_THAT(F64ToI64(kF64TwoPow128, IeeeRoundingMode::kRoundToNearestEven),
++              FpResultIs(kI64Max, kIeeeInvalidOp));
++  EXPECT_THAT(F64ToU64(kF64NegTwoPow128, IeeeRoundingMode::kRoundToNearestEven),
++              FpResultIs(uint64_t{0}, kIeeeInvalidOp));
++  EXPECT_THAT(F64ToU64(kF64NegOne, IeeeRoundingMode::kRoundTowardsZero),
++              FpResultIs(uint64_t{0}, kIeeeInvalidOp));
++}
++
++TEST(FpHelpersTest, FloatToIntFiniteBoundaryAndOverflowSaturation) {
++  EXPECT_THAT(F32ToI32(uint32_t{0xcf00'0000u},  // -2^31
++                       IeeeRoundingMode::kRoundToNearestEven),
++              FpResultIs(kI32Min));
++  EXPECT_THAT(F64ToI32(uint64_t{0xc1e0'0000'0008'0000},  // -2147483648.25
++                       IeeeRoundingMode::kRoundTowardsZero),
++              FpResultIs(kI32Min, kIeeeInexact));
++  EXPECT_THAT(F32ToI32(uint32_t{0x4f00'0000u},  // +2^31
++                       IeeeRoundingMode::kRoundToNearestEven),
++              FpResultIs(kI32Max, kIeeeInvalidOp));
++  EXPECT_THAT(F64ToI32(uint64_t{0xc1e0'0000'0020'0000},  // -2147483649.0
++                       IeeeRoundingMode::kRoundToNearestEven),
++              FpResultIs(kI32Min, kIeeeInvalidOp));
++  EXPECT_THAT(F64ToU32(uint64_t{0x41ef'ffff'ffe0'0000},  // 4294967295.0
++                       IeeeRoundingMode::kRoundToNearestEven),
++              FpResultIs(kU32Max));
++  EXPECT_THAT(F64ToU32(uint64_t{0x41f0'0000'0000'0000},  // 4294967296.0
++                       IeeeRoundingMode::kRoundToNearestEven),
++              FpResultIs(kU32Max, kIeeeInvalidOp));
++  EXPECT_THAT(F32ToU64(uint32_t{0x5f80'0000u},  // 2^64
++                       IeeeRoundingMode::kRoundToNearestEven),
++              FpResultIs(kU64Max, kIeeeInvalidOp));
++}
++
++TEST(FpHelpersTest, IntToFloatZeroNegativeAndExactValues) {
++  EXPECT_THAT(I32ToF16(0, IeeeRoundingMode::kRoundToNearestEven),
++              FpResultIs(kF16PosZero));
++  EXPECT_THAT(U64ToF64(0, IeeeRoundingMode::kRoundToNearestEven),
++              FpResultIs(kF64PosZero));
++  EXPECT_THAT(I32ToF16(-1, IeeeRoundingMode::kRoundToNearestEven),
++              FpResultIs(kF16NegOne));
++  EXPECT_THAT(I32ToF32(-42, IeeeRoundingMode::kRoundToNearestEven),
++              FpResultIs(uint32_t{0xc228'0000u}));  // -42.0f
++  EXPECT_THAT(I64ToF32(kI64Min, IeeeRoundingMode::kRoundToNearestEven),
++              FpResultIs(uint32_t{0xdf00'0000u}));  // -2^63
++  EXPECT_THAT(I32ToF16(-4096, IeeeRoundingMode::kRoundDown),
++              FpResultIs(kF16NegFourThousandNinetySix));
++  EXPECT_THAT(I32ToF16(4096, IeeeRoundingMode::kRoundUp),
++              FpResultIs(kF16FourThousandNinetySix));
++}
++
++TEST(FpHelpersTest, IntToFloatTieCarryAndMaxIntRounding) {
++  EXPECT_THAT(I32ToF16(4098, IeeeRoundingMode::kRoundToNearestEven),
++              FpResultIs(kF16FourThousandNinetySix, kIeeeInexact));
++  EXPECT_THAT(I32ToF16(4099, IeeeRoundingMode::kRoundToNearestEven),
++              FpResultIs(uint16_t{0x6c01u}, kIeeeInexact));  // 4100.0
++  EXPECT_THAT(I32ToF16(4095, IeeeRoundingMode::kRoundToNearestEven),
++              FpResultIs(kF16FourThousandNinetySix, kIeeeInexact));
++  EXPECT_THAT(
++      U32ToF32(uint32_t{0x0100'0003u}, IeeeRoundingMode::kRoundToNearestEven),
++      FpResultIs(uint32_t{0x4b80'0002u}, kIeeeInexact));  // 16777220.0
++  EXPECT_THAT(U64ToF64(kU64Max, IeeeRoundingMode::kRoundTowardsZero),
++              FpResultIs(uint64_t{0x43ef'ffff'ffff'ffff},  // 2^64 - 2^11
++                         kIeeeInexact));
++}
++
++TEST(FpHelpersTest, IntToFloatF16DirectedAndMagnitudeOverflow) {
++  EXPECT_THAT(I64ToF16(kI64Min, IeeeRoundingMode::kRoundToNearestEven),
++              FpResultIs(kF16NegInf, kIeeeOverflow | kIeeeInexact));
++  EXPECT_THAT(I32ToF16(kF16TwoPow16, IeeeRoundingMode::kRoundTowardsZero),
++              FpResultIs(kF16MaxFinite, kIeeeOverflow | kIeeeInexact));
++  EXPECT_THAT(I32ToF16(kF16TwoPow16, IeeeRoundingMode::kRoundDown),
++              FpResultIs(kF16MaxFinite, kIeeeOverflow | kIeeeInexact));
++  EXPECT_THAT(I32ToF16(kF16TwoPow16, IeeeRoundingMode::kRoundUp),
++              FpResultIs(kF16PosInf, kIeeeOverflow | kIeeeInexact));
++  EXPECT_THAT(I32ToF16(-kF16TwoPow16, IeeeRoundingMode::kRoundDown),
++              FpResultIs(kF16NegInf, kIeeeOverflow | kIeeeInexact));
++  EXPECT_THAT(I32ToF16(-kF16TwoPow16, IeeeRoundingMode::kRoundUp),
++              FpResultIs(kF16NegMaxFinite, kIeeeOverflow | kIeeeInexact));
++  EXPECT_THAT(I32ToF16(-kF16TwoPow16, IeeeRoundingMode::kRoundTowardsZero),
++              FpResultIs(kF16NegMaxFinite, kIeeeOverflow | kIeeeInexact));
++}
++
++TEST(FpHelpersTest, CallerRoundDownPreservedAcrossScalarAndBatchOps) {
++  ScopedCallerRoundDownForTesting dirty_rm;
++  ASSERT_TRUE(IsHostRoundDownForTesting());
++
++  EXPECT_THAT(F64ToI64(kF64NegTwoPow63, IeeeRoundingMode::kRoundToNearestEven),
++              FpResultIs(kI64Min));
++  EXPECT_THAT(F64ToU64(kF64NegHalf, IeeeRoundingMode::kRoundDown),
++              FpResultIs(uint64_t{0}, kIeeeInvalidOp));
++  EXPECT_THAT(F64ToU64(kF64NegHalf, IeeeRoundingMode::kRoundTowardsZero),
++              FpResultIs(uint64_t{0}, kIeeeInexact));
++  EXPECT_THAT(
++      I32ToF16(kF16OverflowIntInput, IeeeRoundingMode::kRoundToNearestEven),
++      FpResultIs(kF16PosInf, kIeeeOverflow | kIeeeInexact));
++
++  static constexpr uint32_t kLhs32[] = {kF32One, kF32One};
++  static constexpr uint32_t kRhs32[] = {kF32TwoPowNeg24, kF32PosZero};
++  uint32_t out32[2] = {};
++  const uint32_t fflags32 =
++      F32AddBatch(kLhs32, kRhs32, IeeeRoundingMode::kRoundToNearestTiesToMax,
++                  absl::MakeSpan(out32));
++  EXPECT_EQ(out32[0], kF32OnePlusUlp);
++  EXPECT_EQ(out32[1], kF32One);
++  EXPECT_EQ(fflags32, kIeeeInexact);
++  EXPECT_TRUE(IsHostRoundDownForTesting());
++}
++
++TEST(FpHelpersTest, BatchSpanClampsToShortestAndAccumulatesFlags) {
++  static constexpr uint32_t kBatchLhs[] = {kF32One, kF32PosInf,
++                                           kF32TwoPowNeg24};
++  static constexpr uint32_t kBatchRhs[] = {kF32TwoPowNeg24, kF32NegInf};
++  uint32_t batch_out[3] = {0xdead'beefu, 0xdead'beefu, 0xdead'beefu};
++  const uint32_t batch_fflags =
++      F32AddBatch(kBatchLhs, kBatchRhs, IeeeRoundingMode::kRoundUp,
++                  absl::MakeSpan(batch_out));
++  EXPECT_EQ(batch_out[0], kF32OnePlusUlp);
++  EXPECT_EQ(batch_out[1], kF32CanonQNaN);
++  EXPECT_EQ(batch_out[2], 0xdead'beefu);
++  EXPECT_EQ(batch_fflags, kIeeeInexact | kIeeeInvalidOp);
++}
++
++}  // namespace

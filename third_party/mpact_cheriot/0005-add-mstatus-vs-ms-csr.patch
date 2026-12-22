@@ -1,0 +1,390 @@
+diff --git a/cheriot/cheriot_state.h b/cheriot/cheriot_state.h
+index 43704d7..76f298c 100644
+--- a/cheriot/cheriot_state.h
++++ b/cheriot/cheriot_state.h
+@@ -167,6 +167,46 @@ struct InterruptInfo {
+ };
+ using InterruptInfoList = std::deque<InterruptInfo>;
+ 
++// CHERIoT mstatus subclass that enables VS [10:9] and MS [30:29] and
++// dynamically recomputes SD (bit 63, exposed at RV32 bit 31 by
++// CompressMStatus64) whenever mstatus is updated.
++class CheriotMStatus : public RiscVMStatus {
++ public:
++  static constexpr uint64_t kCheriotReadMask =
++      RiscVMStatus::kDefaultReadMask | 0x6000'0600ULL;
++  static constexpr uint64_t kCheriotWriteMask =
++      RiscVMStatus::kDefaultWriteMask | 0x6000'0600ULL;
++
++  CheriotMStatus(uint32_t initial_value, generic::ArchState* state,
++                 RiscVMIsa* misa)
++      : RiscVMStatus(initial_value, state, misa, kCheriotReadMask,
++                     kCheriotWriteMask) {
++    Set(GetUint64());
++  }
++
++  ~CheriotMStatus() override = default;
++
++  // Preserve RiscVMStatus::Set(uint32_t) alongside the 64-bit override.
++  using RiscVMStatus::Set;
++
++  void Set(uint64_t value) override {
++    const bool dirty =
++        (((value >> 13) & 0b11ULL) == 3) || (((value >> 9) & 0b11ULL) == 3) ||
++        (((value >> 15) & 0b11ULL) == 3) || (((value >> 29) & 0b11ULL) == 3);
++    value &= ~(uint64_t{1} << 63);
++    value &= ~(uint64_t{1} << 31);
++    if (dirty) {
++      value |= (uint64_t{1} << 63);
++    }
++    RiscVMStatus::Set(value);
++  }
++
++  int vs() { return GetterHelper<9, 0b11>(); }
++  int ms() { return GetterHelper<29, 0b11>(); }
++  void set_vs(uint32_t value) { SetterHelper<9, 0b11>(value); }
++  void set_ms(uint32_t value) { SetterHelper<29, 0b11>(value); }
++};
++
+ class CheriotState : public generic::ArchState {
+  public:
+   static constexpr int kVersion0Dot5 = 50;
+@@ -402,7 +442,7 @@ class CheriotState : public generic::ArchState {
+   void set_rv_vector(CheriotVectorState* rv_vector) { rv_vector_ = rv_vector; }
+   void set_vector_register_width(int value) { vector_register_width_ = value; }
+   int vector_register_width() const { return vector_register_width_; }
+-  RiscVMStatus* mstatus() { return mstatus_; }
++  CheriotMStatus* mstatus() { return mstatus_; }
+   RiscVMIsa* misa() { return misa_; }
+   RiscVMIp* mip() { return mip_; }
+   RiscVMIe* mie() { return mie_; }
+@@ -474,7 +514,7 @@ class CheriotState : public generic::ArchState {
+   // By default, execute in machine mode.
+   PrivilegeMode privilege_mode_ = PrivilegeMode::kMachine;
+   // Handles to frequently used CSRs.
+-  RiscVMStatus* mstatus_ = nullptr;
++  CheriotMStatus* mstatus_ = nullptr;
+   RiscVMIsa* misa_ = nullptr;
+   RiscVMIp* mip_ = nullptr;
+   RiscVMIe* mie_ = nullptr;
+diff --git a/cheriot/cheriot_vector_state.cc b/cheriot/cheriot_vector_state.cc
+index f5fc5a4..6c9a1ee 100644
+--- a/cheriot/cheriot_vector_state.cc
++++ b/cheriot/cheriot_vector_state.cc
+@@ -169,16 +169,29 @@ CheriotVectorState::CheriotVectorState(CheriotState* state, int byte_length)
+ void CheriotVectorState::SetVectorType(uint32_t vtype) {
+   static const int lmul8_values[8] = {8, 16, 32, 64, 0, 1, 2, 4};
+   static const int sew_values[8] = {8, 16, 32, 64, 0, 0, 0, 0};
++  const int lmul8 = lmul8_values[vtype & 0b111];
++  const int sew_bits = sew_values[(vtype >> 3) & 0b111];
++  const bool invalid =
++      ((vtype & ~0x1ffU) != 0) || (lmul8 == 0) || (sew_bits == 0);
++  if (invalid) {
++    set_vtype(0x8000'0000U);
++    max_vector_length_ = 0;
++    vector_length_ = 0;
++    set_vector_exception();
++    return;
++  }
++  clear_vector_exception();
+   set_vtype(vtype);
+   // The vtype field is divided into the following fields:
+   // [2..0]: vector length multiplier.
+   // [5..3]: element width specifier.
+   // [6]:    vector tail agnostic bit.
+   // [7]:    vector mask agnostic bit.
++  // [8]:    altfmt bit.
+   // Extract the lmul.
+-  set_vector_length_multiplier(lmul8_values[(vtype & 0b111)]);
++  set_vector_length_multiplier(lmul8);
+   // Extract the sew and convert from bits to bytes.
+-  set_selected_element_width(sew_values[(vtype >> 3) & 0b111] >> 3);
++  set_selected_element_width(sew_bits >> 3);
+   // Extract the tail and mask agnostic flags.
+   set_vector_tail_agnostic(static_cast<bool>((vtype >> 6) & 0b1));
+   set_vector_mask_agnostic(static_cast<bool>((vtype >> 7) & 0b1));
+diff --git a/cheriot/cheriot_vector_state.h b/cheriot/cheriot_vector_state.h
+index a2898ea..5615a90 100644
+--- a/cheriot/cheriot_vector_state.h
++++ b/cheriot/cheriot_vector_state.h
+@@ -144,6 +144,7 @@ class CheriotVectorState {
+   void set_vector_exception() { vector_exception_ = true; }
+   uint32_t vtype() const { return vtype_; }
+   void set_vtype(uint32_t value) { vtype_ = value; }
++  bool altfmt() const { return (vtype_ & 0x100U) != 0; }
+   int vector_register_byte_length() const {
+     return vector_register_byte_length_;
+   }
+diff --git a/cheriot/riscv_cheriot_instruction_helpers.h b/cheriot/riscv_cheriot_instruction_helpers.h
+index e943eab..77bf815 100644
+--- a/cheriot/riscv_cheriot_instruction_helpers.h
++++ b/cheriot/riscv_cheriot_instruction_helpers.h
+@@ -55,12 +55,49 @@ using ::mpact::sim::riscv::ScopedFPStatus;
+ using CapReg = CheriotRegister;
+ using PB = ::mpact::sim::cheriot::CheriotRegister::PermissionBits;
+ 
++// Get the source capability register.
++inline CapReg* GetCapSource(const Instruction* instruction, int i) {
++  return static_cast<CapReg*>(
++      std::any_cast<RegisterBase*>(instruction->Source(i)->GetObject()));
++}
++
+ // Get the destination capability register.
+ static inline CapReg* GetCapDest(const Instruction* instruction, int i) {
+   return static_cast<CapReg*>(
+       std::any_cast<RegisterBase*>(instruction->Destination(i)->GetObject()));
+ }
+ 
++// Validates capability tag, unsealed state, and load/store permission for
++// memory instructions, raising the corresponding CHERIoT exception on failure.
++inline bool CheckCapForMemoryAccess(const Instruction* instruction,
++                                    CapReg* cap_reg, CheriotState* state,
++                                    bool is_store) {
++  if (!cap_reg->tag()) {
++    state->HandleCheriRegException(instruction, instruction->address(),
++                                   ExceptionCode::kCapExTagViolation, cap_reg);
++    return false;
++  }
++  if (cap_reg->IsSealed()) {
++    state->HandleCheriRegException(instruction, instruction->address(),
++                                   ExceptionCode::kCapExSealViolation, cap_reg);
++    return false;
++  }
++  if (is_store) {
++    if (!cap_reg->HasPermission(CheriotRegister::kPermitStore)) {
++      state->HandleCheriRegException(instruction, instruction->address(),
++                                     ExceptionCode::kCapExPermitStoreViolation,
++                                     cap_reg);
++      return false;
++    }
++  } else if (!cap_reg->HasPermission(CheriotRegister::kPermitLoad)) {
++    state->HandleCheriRegException(instruction, instruction->address(),
++                                   ExceptionCode::kCapExPermitLoadViolation,
++                                   cap_reg);
++    return false;
++  }
++  return true;
++}
++
+ // Writing an integer result requires invalidating the capability and setting
+ // it to null.
+ template <typename Result>
+diff --git a/cheriot/riscv_cheriot_vector.bin_fmt b/cheriot/riscv_cheriot_vector.bin_fmt
+index 8970e9e..74d56ec 100644
+--- a/cheriot/riscv_cheriot_vector.bin_fmt
++++ b/cheriot/riscv_cheriot_vector.bin_fmt
+@@ -94,22 +94,22 @@ instruction group RiscVVInst32[32] : Inst32Format {
+   vle32ff : VMem : nf == 0, mew == 0, mop == 0b00, lumop == 0b10000, width == 0b110, opcode == 0b000'0111;
+   vle64ff : VMem : nf == 0, mew == 0, mop == 0b00, lumop == 0b10000, width == 0b111, opcode == 0b000'0111;
+   // Unit stride, whole register load.
+-  vl1re8  : VMem : nf == 0, mop == 0b00, vm == 1, lumop == 0b01000, width == 0b000, opcode == 0b000'0111;
+-  vl1re16 : VMem : nf == 0, mop == 0b00, vm == 1, lumop == 0b01000, width == 0b101, opcode == 0b000'0111;
+-  vl1re32 : VMem : nf == 0, mop == 0b00, vm == 1, lumop == 0b01000, width == 0b110, opcode == 0b000'0111;
+-  vl1re64 : VMem : nf == 0, mop == 0b00, vm == 1, lumop == 0b01000, width == 0b111, opcode == 0b000'0111;
+-  vl2re8  : VMem : nf == 1, mop == 0b00, vm == 1, lumop == 0b01000, width == 0b000, opcode == 0b000'0111;
+-  vl2re16 : VMem : nf == 1, mop == 0b00, vm == 1, lumop == 0b01000, width == 0b101, opcode == 0b000'0111;
+-  vl2re32 : VMem : nf == 1, mop == 0b00, vm == 1, lumop == 0b01000, width == 0b110, opcode == 0b000'0111;
+-  vl2re64 : VMem : nf == 1, mop == 0b00, vm == 1, lumop == 0b01000, width == 0b111, opcode == 0b000'0111;
+-  vl4re8  : VMem : nf == 3, mop == 0b00, vm == 1, lumop == 0b01000, width == 0b000, opcode == 0b000'0111;
+-  vl4re16 : VMem : nf == 3, mop == 0b00, vm == 1, lumop == 0b01000, width == 0b101, opcode == 0b000'0111;
+-  vl4re32 : VMem : nf == 3, mop == 0b00, vm == 1, lumop == 0b01000, width == 0b110, opcode == 0b000'0111;
+-  vl4re64 : VMem : nf == 3, mop == 0b00, vm == 1, lumop == 0b01000, width == 0b111, opcode == 0b000'0111;
+-  vl8re8  : VMem : nf == 7, mop == 0b00, vm == 1, lumop == 0b01000, width == 0b000, opcode == 0b000'0111;
+-  vl8re16 : VMem : nf == 7, mop == 0b00, vm == 1, lumop == 0b01000, width == 0b101, opcode == 0b000'0111;
+-  vl8re32 : VMem : nf == 7, mop == 0b00, vm == 1, lumop == 0b01000, width == 0b110, opcode == 0b000'0111;
+-  vl8re64 : VMem : nf == 7, mop == 0b00, vm == 1, lumop == 0b01000, width == 0b111, opcode == 0b000'0111;
++  vl1re8  : VMem : nf == 0, mew == 0, mop == 0b00, vm == 1, lumop == 0b01000, width == 0b000, opcode == 0b000'0111;
++  vl1re16 : VMem : nf == 0, mew == 0, mop == 0b00, vm == 1, lumop == 0b01000, width == 0b101, opcode == 0b000'0111;
++  vl1re32 : VMem : nf == 0, mew == 0, mop == 0b00, vm == 1, lumop == 0b01000, width == 0b110, opcode == 0b000'0111;
++  vl1re64 : VMem : nf == 0, mew == 0, mop == 0b00, vm == 1, lumop == 0b01000, width == 0b111, opcode == 0b000'0111;
++  vl2re8  : VMem : nf == 1, mew == 0, mop == 0b00, vm == 1, lumop == 0b01000, width == 0b000, opcode == 0b000'0111;
++  vl2re16 : VMem : nf == 1, mew == 0, mop == 0b00, vm == 1, lumop == 0b01000, width == 0b101, opcode == 0b000'0111;
++  vl2re32 : VMem : nf == 1, mew == 0, mop == 0b00, vm == 1, lumop == 0b01000, width == 0b110, opcode == 0b000'0111;
++  vl2re64 : VMem : nf == 1, mew == 0, mop == 0b00, vm == 1, lumop == 0b01000, width == 0b111, opcode == 0b000'0111;
++  vl4re8  : VMem : nf == 3, mew == 0, mop == 0b00, vm == 1, lumop == 0b01000, width == 0b000, opcode == 0b000'0111;
++  vl4re16 : VMem : nf == 3, mew == 0, mop == 0b00, vm == 1, lumop == 0b01000, width == 0b101, opcode == 0b000'0111;
++  vl4re32 : VMem : nf == 3, mew == 0, mop == 0b00, vm == 1, lumop == 0b01000, width == 0b110, opcode == 0b000'0111;
++  vl4re64 : VMem : nf == 3, mew == 0, mop == 0b00, vm == 1, lumop == 0b01000, width == 0b111, opcode == 0b000'0111;
++  vl8re8  : VMem : nf == 7, mew == 0, mop == 0b00, vm == 1, lumop == 0b01000, width == 0b000, opcode == 0b000'0111;
++  vl8re16 : VMem : nf == 7, mew == 0, mop == 0b00, vm == 1, lumop == 0b01000, width == 0b101, opcode == 0b000'0111;
++  vl8re32 : VMem : nf == 7, mew == 0, mop == 0b00, vm == 1, lumop == 0b01000, width == 0b110, opcode == 0b000'0111;
++  vl8re64 : VMem : nf == 7, mew == 0, mop == 0b00, vm == 1, lumop == 0b01000, width == 0b111, opcode == 0b000'0111;
+   // Vector load strided.
+   vlse8  : VMem : nf == 0, mew == 0, mop == 0b10, width == 0b000, opcode == 0b000'0111;
+   vlse16 : VMem : nf == 0, mew == 0, mop == 0b10, width == 0b101, opcode == 0b000'0111;
+@@ -162,22 +162,22 @@ instruction group RiscVVInst32[32] : Inst32Format {
+   vse32ff : VMem : mew == 0, mop == 0b00, sumop == 0b10000, width == 0b110, opcode == 0b010'0111;
+   vse64ff : VMem : mew == 0, mop == 0b00, sumop == 0b10000, width == 0b111, opcode == 0b010'0111;
+   // Unit stride, whole register store.
+-  vs1re8  : VMem : nf == 0, mop == 0b00, vm == 1, sumop == 0b01000, width == 0b000, opcode == 0b010'0111;
+-  vs1re16 : VMem : nf == 0, mop == 0b00, vm == 1, sumop == 0b01000, width == 0b101, opcode == 0b010'0111;
+-  vs1re32 : VMem : nf == 0, mop == 0b00, vm == 1, sumop == 0b01000, width == 0b110, opcode == 0b010'0111;
+-  vs1re64 : VMem : nf == 0, mop == 0b00, vm == 1, sumop == 0b01000, width == 0b111, opcode == 0b010'0111;
+-  vs2re8  : VMem : nf == 1, mop == 0b00, vm == 1, sumop == 0b01000, width == 0b000, opcode == 0b010'0111;
+-  vs2re16 : VMem : nf == 1, mop == 0b00, vm == 1, sumop == 0b01000, width == 0b101, opcode == 0b010'0111;
+-  vs2re32 : VMem : nf == 1, mop == 0b00, vm == 1, sumop == 0b01000, width == 0b110, opcode == 0b010'0111;
+-  vs2re64 : VMem : nf == 1, mop == 0b00, vm == 1, sumop == 0b01000, width == 0b111, opcode == 0b010'0111;
+-  vs4re8  : VMem : nf == 3, mop == 0b00, vm == 1, sumop == 0b01000, width == 0b000, opcode == 0b010'0111;
+-  vs4re16 : VMem : nf == 3, mop == 0b00, vm == 1, sumop == 0b01000, width == 0b101, opcode == 0b010'0111;
+-  vs4re32 : VMem : nf == 3, mop == 0b00, vm == 1, sumop == 0b01000, width == 0b110, opcode == 0b010'0111;
+-  vs4re64 : VMem : nf == 3, mop == 0b00, vm == 1, sumop == 0b01000, width == 0b111, opcode == 0b010'0111;
+-  vs8re8  : VMem : nf == 7, mop == 0b00, vm == 1, sumop == 0b01000, width == 0b000, opcode == 0b010'0111;
+-  vs8re16 : VMem : nf == 7, mop == 0b00, vm == 1, sumop == 0b01000, width == 0b101, opcode == 0b010'0111;
+-  vs8re32 : VMem : nf == 7, mop == 0b00, vm == 1, sumop == 0b01000, width == 0b110, opcode == 0b010'0111;
+-  vs8re64 : VMem : nf == 7, mop == 0b00, vm == 1, sumop == 0b01000, width == 0b111, opcode == 0b010'0111;
++  vs1re8  : VMem : nf == 0, mew == 0, mop == 0b00, vm == 1, sumop == 0b01000, width == 0b000, opcode == 0b010'0111;
++  vs1re16 : VMem : nf == 0, mew == 0, mop == 0b00, vm == 1, sumop == 0b01000, width == 0b101, opcode == 0b010'0111;
++  vs1re32 : VMem : nf == 0, mew == 0, mop == 0b00, vm == 1, sumop == 0b01000, width == 0b110, opcode == 0b010'0111;
++  vs1re64 : VMem : nf == 0, mew == 0, mop == 0b00, vm == 1, sumop == 0b01000, width == 0b111, opcode == 0b010'0111;
++  vs2re8  : VMem : nf == 1, mew == 0, mop == 0b00, vm == 1, sumop == 0b01000, width == 0b000, opcode == 0b010'0111;
++  vs2re16 : VMem : nf == 1, mew == 0, mop == 0b00, vm == 1, sumop == 0b01000, width == 0b101, opcode == 0b010'0111;
++  vs2re32 : VMem : nf == 1, mew == 0, mop == 0b00, vm == 1, sumop == 0b01000, width == 0b110, opcode == 0b010'0111;
++  vs2re64 : VMem : nf == 1, mew == 0, mop == 0b00, vm == 1, sumop == 0b01000, width == 0b111, opcode == 0b010'0111;
++  vs4re8  : VMem : nf == 3, mew == 0, mop == 0b00, vm == 1, sumop == 0b01000, width == 0b000, opcode == 0b010'0111;
++  vs4re16 : VMem : nf == 3, mew == 0, mop == 0b00, vm == 1, sumop == 0b01000, width == 0b101, opcode == 0b010'0111;
++  vs4re32 : VMem : nf == 3, mew == 0, mop == 0b00, vm == 1, sumop == 0b01000, width == 0b110, opcode == 0b010'0111;
++  vs4re64 : VMem : nf == 3, mew == 0, mop == 0b00, vm == 1, sumop == 0b01000, width == 0b111, opcode == 0b010'0111;
++  vs8re8  : VMem : nf == 7, mew == 0, mop == 0b00, vm == 1, sumop == 0b01000, width == 0b000, opcode == 0b010'0111;
++  vs8re16 : VMem : nf == 7, mew == 0, mop == 0b00, vm == 1, sumop == 0b01000, width == 0b101, opcode == 0b010'0111;
++  vs8re32 : VMem : nf == 7, mew == 0, mop == 0b00, vm == 1, sumop == 0b01000, width == 0b110, opcode == 0b010'0111;
++  vs8re64 : VMem : nf == 7, mew == 0, mop == 0b00, vm == 1, sumop == 0b01000, width == 0b111, opcode == 0b010'0111;
+   // Store strided.
+   vsse8  : VMem : mew == 0, mop == 0b10, width == 0b000, opcode == 0b010'0111;
+   vsse16 : VMem : mew == 0, mop == 0b10, width == 0b101, opcode == 0b010'0111;
+diff --git a/cheriot/riscv_cheriot_vector_memory_instructions.cc b/cheriot/riscv_cheriot_vector_memory_instructions.cc
+index 0872b63..6b6a2f6 100644
+--- a/cheriot/riscv_cheriot_vector_memory_instructions.cc
++++ b/cheriot/riscv_cheriot_vector_memory_instructions.cc
+@@ -41,44 +41,6 @@ using ::mpact::sim::riscv::RV32VectorSourceOperand;
+ using ::mpact::sim::riscv::VectorLoadContext;
+ using CapReg = CheriotRegister;
+ 
+-// Helper to get capability register source and destination registers.
+-static inline CapReg* GetCapSource(const Instruction* instruction, int i) {
+-  return static_cast<CapReg*>(
+-      std::any_cast<RegisterBase*>(instruction->Source(i)->GetObject()));
+-}
+-
+-static inline bool CheckCapForMemoryAccess(const Instruction* instruction,
+-                                           CapReg* cap_reg, CheriotState* state,
+-                                           bool is_store) {
+-  // Check for tag unset.
+-  if (!cap_reg->tag()) {
+-    state->HandleCheriRegException(instruction, instruction->address(),
+-                                   ExceptionCode::kCapExTagViolation, cap_reg);
+-    return false;
+-  }
+-  // Check for sealed.
+-  if (cap_reg->IsSealed()) {
+-    state->HandleCheriRegException(instruction, instruction->address(),
+-                                   ExceptionCode::kCapExSealViolation, cap_reg);
+-    return false;
+-  }
+-  // Check for permissions.
+-  if (is_store) {
+-    if (!cap_reg->HasPermission(CheriotRegister::kPermitStore)) {
+-      state->HandleCheriRegException(instruction, instruction->address(),
+-                                     ExceptionCode::kCapExPermitStoreViolation,
+-                                     cap_reg);
+-      return false;
+-    }
+-  } else if (!cap_reg->HasPermission(CheriotRegister::kPermitLoad)) {
+-    state->HandleCheriRegException(instruction, instruction->address(),
+-                                   ExceptionCode::kCapExPermitLoadViolation,
+-                                   cap_reg);
+-    return false;
+-  }
+-  return true;
+-}
+-
+ static inline bool CheckCapBounds(const Instruction* instruction,
+                                   uint64_t address, int el_width,
+                                   CapReg* cap_reg, CheriotState* state) {
+@@ -215,13 +177,24 @@ absl::Status WriteBackSegmentLoadData(int vector_register_byte_length,
+ void Vsetvl(bool rd_zero, bool rs1_zero, const Instruction* inst) {
+   auto* rv_state = static_cast<CheriotState*>(inst->state());
+   auto* rv_vector = rv_state->rv_vector();
+-  uint32_t vtype = GetInstructionSource<uint32_t>(inst, 1) & 0b1'1'111'111;
++  rv_vector->clear_vstart();
++  // ZVT spec: vset* instructions clear mtype to 0 (unconfigured).
++  if (auto mtype = rv_state->csr_set()->GetCsr(0xC23); mtype.ok()) {
++    (*mtype)->Reset();
++  }
++  uint32_t vtype = GetInstructionSource<uint32_t>(inst, 1);
+   // Get previous vtype.
+   uint32_t prev_vtype = rv_vector->vtype();
+   // Get previous max length.
+   int old_max_length = rv_vector->max_vector_length();
+   // Set the new vector type.
+   rv_vector->SetVectorType(vtype);
++  if (rv_vector->vector_exception()) {
++    if (!rd_zero) {
++      WriteCapIntResult<uint32_t>(inst, 0, 0);
++    }
++    return;
++  }
+   auto new_max_length = rv_vector->max_vector_length();
+   uint32_t vl = new_max_length;
+   if (rs1_zero && rd_zero) {  // If rs1 and rd are both zero.
+diff --git a/cheriot/riscv_cheriot_zicsr_instructions.cc b/cheriot/riscv_cheriot_zicsr_instructions.cc
+index 63d6948..9078bc5 100644
+--- a/cheriot/riscv_cheriot_zicsr_instructions.cc
++++ b/cheriot/riscv_cheriot_zicsr_instructions.cc
+@@ -77,6 +77,12 @@ bool CheckCsrPermission(int csr_index, Instruction* instruction,
+   auto required_mode = (csr_index >> 8) & 0x3;
+   auto* state = static_cast<CheriotState*>(instruction->state());
+   auto current_mode = PrivilegeMode::kMachine;
++  // Read-only CSRs have csr[11:10] == 0b11 (0xC00..0xFFF).
++  if (is_write && (((csr_index >> 10) & 0x3) == 0x3)) {
++    state->Trap(/*is_interrupt*/ false, 0, *RV_EC::kIllegalInstruction,
++                instruction->address(), instruction);
++    return false;
++  }
+   // If the register isn't available in CHERIoT, throw an exception.
+   if (required_mode == *PrivilegeMode::kSupervisor) {
+     state->Trap(/*is_interrupt*/ false, 0, *RV_EC::kIllegalInstruction,
+@@ -89,6 +95,12 @@ bool CheckCsrPermission(int csr_index, Instruction* instruction,
+                 instruction->address(), instruction);
+     return false;
+   }
++  // ZVT mtype CSR (0xC23) requires mstatus.VS != Off.
++  if (csr_index == 0xC23 && state->mstatus()->vs() == 0) {
++    state->Trap(/*is_interrupt*/ false, 0, *RV_EC::kIllegalInstruction,
++                instruction->address(), instruction);
++    return false;
++  }
+   // Accesses to fflags, frm, and fcsr are all ok.
+   if ((csr_index >= *RiscVCheriotCsrEnum::kFFlags) &&
+       (csr_index <= *RiscVCheriotCsrEnum::kFCsr)) {
+@@ -139,6 +151,7 @@ static inline void RVZiCsrrw(Instruction* instruction) {
+   auto* csr = result.value();
+   // Update the register.
+   auto csr_val = ReadCsr<T>(csr);
++  if (state->branch()) return;
+   WriteCapIntResult(instruction, 0, csr_val);
+   // Write the new value to the csr.
+   csr->Write(new_value);
+@@ -169,6 +182,7 @@ static inline void RVZiCsrrs(Instruction* instruction) {
+   auto* csr = result.value();
+   // Update the register.
+   auto csr_val = ReadCsr<T>(csr);
++  if (state->branch()) return;
+   WriteCapIntResult(instruction, 0, csr_val);
+   // Write the new value to the csr.
+   csr->SetBits(new_value);
+@@ -199,6 +213,7 @@ static inline void RVZiCsrrc(Instruction* instruction) {
+   auto* csr = result.value();
+   // Write the current value of the CSR to the destination register.
+   auto csr_val = ReadCsr<T>(csr);
++  if (state->branch()) return;
+   WriteCapIntResult(instruction, 0, csr_val);
+   // Write the new value to the csr.
+   csr->ClearBits(new_value);
+@@ -251,6 +266,7 @@ static inline void RVZiCsrrNw(Instruction* instruction) {
+   // Get the CSR object.
+   auto* csr = result.value();
+   auto csr_val = ReadCsr<T>(csr);
++  if (state->branch()) return;
+   WriteCapIntResult(instruction, 0, csr_val);
+ }
+ 

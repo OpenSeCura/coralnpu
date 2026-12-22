@@ -1,0 +1,499 @@
+diff --git a/cheriot/riscv_cheriot_vector_memory_instructions.cc b/cheriot/riscv_cheriot_vector_memory_instructions.cc
+index 7d86a43..2908aa5 100644
+--- a/cheriot/riscv_cheriot_vector_memory_instructions.cc
++++ b/cheriot/riscv_cheriot_vector_memory_instructions.cc
+@@ -48,8 +48,8 @@ static inline CapReg* GetCapSource(const Instruction* instruction, int i) {
+ }
+ 
+ static inline bool CheckCapForMemoryAccess(const Instruction* instruction,
+-                                           CapReg* cap_reg,
+-                                           CheriotState* state) {
++                                           CapReg* cap_reg, CheriotState* state,
++                                           bool is_store) {
+   // Check for tag unset.
+   if (!cap_reg->tag()) {
+     state->HandleCheriRegException(instruction, instruction->address(),
+@@ -63,7 +63,14 @@ static inline bool CheckCapForMemoryAccess(const Instruction* instruction,
+     return false;
+   }
+   // Check for permissions.
+-  if (!cap_reg->HasPermission(CheriotRegister::kPermitLoad)) {
++  if (is_store) {
++    if (!cap_reg->HasPermission(CheriotRegister::kPermitStore)) {
++      state->HandleCheriRegException(instruction, instruction->address(),
++                                     ExceptionCode::kCapExPermitStoreViolation,
++                                     cap_reg);
++      return false;
++    }
++  } else if (!cap_reg->HasPermission(CheriotRegister::kPermitLoad)) {
+     state->HandleCheriRegException(instruction, instruction->address(),
+                                    ExceptionCode::kCapExPermitLoadViolation,
+                                    cap_reg);
+@@ -264,7 +271,9 @@ void VlStrided(int element_width, const Instruction* inst) {
+   auto* rv_vector = state->rv_vector();
+   int start = rv_vector->vstart();
+   auto cap_reg = GetCapSource(inst, 0);
+-  if (!CheckCapForMemoryAccess(inst, cap_reg, state)) return;
++  if (!CheckCapForMemoryAccess(inst, cap_reg, state, /*is_store=*/false)) {
++    return;
++  }
+   uint64_t base = cap_reg->address();
+   int64_t stride = GetInstructionSource<int64_t>(inst, 1);
+   int emul = element_width * rv_vector->vector_length_multiplier() /
+@@ -337,7 +346,9 @@ void Vlm(const Instruction* inst) {
+   auto* rv_vector = state->rv_vector();
+   int start = rv_vector->vstart();
+   auto cap_reg = GetCapSource(inst, 0);
+-  if (!CheckCapForMemoryAccess(inst, cap_reg, state)) return;
++  if (!CheckCapForMemoryAccess(inst, cap_reg, state, /*is_store=*/false)) {
++    return;
++  }
+   uint64_t base = cap_reg->address();
+   // Compute the number of bytes to be loaded.
+   int num_bytes = rv_vector->vector_register_byte_length() - start;
+@@ -392,7 +403,9 @@ void VlIndexed(int index_width, const Instruction* inst) {
+   auto* rv_vector = state->rv_vector();
+   int start = rv_vector->vstart();
+   auto cap_reg = GetCapSource(inst, 0);
+-  if (!CheckCapForMemoryAccess(inst, cap_reg, state)) return;
++  if (!CheckCapForMemoryAccess(inst, cap_reg, state, /*is_store=*/false)) {
++    return;
++  }
+   uint64_t base = cap_reg->address();
+   int element_width = rv_vector->selected_element_width();
+   int lmul = rv_vector->vector_length_multiplier();
+@@ -489,7 +502,9 @@ void VlRegister(int num_regs, int element_width_bytes,
+   auto* state = static_cast<CheriotState*>(inst->state());
+   auto* rv_vector = state->rv_vector();
+   auto cap_reg = GetCapSource(inst, 0);
+-  if (!CheckCapForMemoryAccess(inst, cap_reg, state)) return;
++  if (!CheckCapForMemoryAccess(inst, cap_reg, state, /*is_store=*/false)) {
++    return;
++  }
+   uint64_t base = cap_reg->address();
+   int num_elements =
+       rv_vector->vector_register_byte_length() * num_regs / element_width_bytes;
+@@ -547,7 +562,9 @@ void VlSegment(int element_width, const Instruction* inst) {
+   auto* rv_vector = state->rv_vector();
+   int start = rv_vector->vstart();
+   auto cap_reg = GetCapSource(inst, 0);
+-  if (!CheckCapForMemoryAccess(inst, cap_reg, state)) return;
++  if (!CheckCapForMemoryAccess(inst, cap_reg, state, /*is_store=*/false)) {
++    return;
++  }
+   uint64_t base = cap_reg->address();
+   auto src_mask_op = static_cast<RV32VectorSourceOperand*>(inst->Source(1));
+   auto src_masks = src_mask_op->GetRegister(0)->data_buffer()->Get<uint8_t>();
+@@ -616,7 +633,9 @@ void VlSegmentStrided(int element_width, const Instruction* inst) {
+   auto* rv_vector = state->rv_vector();
+   int start = rv_vector->vstart();
+   auto cap_reg = GetCapSource(inst, 0);
+-  if (!CheckCapForMemoryAccess(inst, cap_reg, state)) return;
++  if (!CheckCapForMemoryAccess(inst, cap_reg, state, /*is_store=*/false)) {
++    return;
++  }
+   uint64_t base = cap_reg->address();
+   int64_t segment_stride = GetInstructionSource<int64_t>(inst, 1);
+   auto src_mask_op = static_cast<RV32VectorSourceOperand*>(inst->Source(2));
+@@ -686,7 +705,9 @@ void VlSegmentIndexed(int index_width, const Instruction* inst) {
+   auto* rv_vector = state->rv_vector();
+   int start = rv_vector->vstart();
+   auto cap_reg = GetCapSource(inst, 0);
+-  if (!CheckCapForMemoryAccess(inst, cap_reg, state)) return;
++  if (!CheckCapForMemoryAccess(inst, cap_reg, state, /*is_store=*/false)) {
++    return;
++  }
+   uint64_t base = cap_reg->address();
+   auto* index_op = static_cast<RV32VectorSourceOperand*>(inst->Source(1));
+   auto src_mask_op = static_cast<RV32VectorSourceOperand*>(inst->Source(2));
+@@ -842,7 +863,9 @@ void StoreVectorStrided(int vector_length, int vstart, int emul,
+                         const Instruction* inst) {
+   auto* state = static_cast<CheriotState*>(inst->state());
+   auto cap_reg = GetCapSource(inst, 1);
+-  if (!CheckCapForMemoryAccess(inst, cap_reg, state)) return;
++  if (!CheckCapForMemoryAccess(inst, cap_reg, state, /*is_store=*/true)) {
++    return;
++  }
+   uint64_t base = cap_reg->address();
+   int64_t stride = GetInstructionSource<int64_t>(inst, 2);
+   auto* src_mask_op = static_cast<RV32VectorSourceOperand*>(inst->Source(3));
+@@ -929,7 +952,9 @@ void Vsm(const Instruction* inst) {
+   auto* state = static_cast<CheriotState*>(inst->state());
+   auto* rv_vector = state->rv_vector();
+   auto cap_reg = GetCapSource(inst, 1);
+-  if (!CheckCapForMemoryAccess(inst, cap_reg, state)) return;
++  if (!CheckCapForMemoryAccess(inst, cap_reg, state, /*is_store=*/true)) {
++    return;
++  }
+   uint64_t base = cap_reg->address();
+   // Compute base address.
+   int start = rv_vector->vstart();
+@@ -979,7 +1004,9 @@ void VsIndexed(int index_width, const Instruction* inst) {
+   auto* state = static_cast<CheriotState*>(inst->state());
+   auto* rv_vector = state->rv_vector();
+   auto cap_reg = GetCapSource(inst, 1);
+-  if (!CheckCapForMemoryAccess(inst, cap_reg, state)) return;
++  if (!CheckCapForMemoryAccess(inst, cap_reg, state, /*is_store=*/true)) {
++    return;
++  }
+   uint64_t base = cap_reg->address();
+   // Compute base address.
+   int start = rv_vector->vstart();
+@@ -1078,7 +1105,9 @@ void VsRegister(int num_regs, const Instruction* inst) {
+   auto* state = static_cast<CheriotState*>(inst->state());
+   auto* rv_vector = state->rv_vector();
+   auto cap_reg = GetCapSource(inst, 1);
+-  if (!CheckCapForMemoryAccess(inst, cap_reg, state)) return;
++  if (!CheckCapForMemoryAccess(inst, cap_reg, state, /*is_store=*/true)) {
++    return;
++  }
+   uint64_t base = cap_reg->address();
+   int num_elements =
+       rv_vector->vector_register_byte_length() * num_regs / sizeof(uint64_t);
+@@ -1115,7 +1144,9 @@ void VsSegment(int element_width, const Instruction* inst) {
+   auto* state = static_cast<CheriotState*>(inst->state());
+   auto* rv_vector = state->rv_vector();
+   auto cap_reg = GetCapSource(inst, 1);
+-  if (!CheckCapForMemoryAccess(inst, cap_reg, state)) return;
++  if (!CheckCapForMemoryAccess(inst, cap_reg, state, /*is_store=*/true)) {
++    return;
++  }
+   uint64_t base_address = cap_reg->address();
+   int start = rv_vector->vstart();
+   auto src_mask_op = static_cast<RV32VectorSourceOperand*>(inst->Source(2));
+@@ -1215,7 +1246,9 @@ void VsSegmentStrided(int element_width, const Instruction* inst) {
+   auto* state = static_cast<CheriotState*>(inst->state());
+   auto* rv_vector = state->rv_vector();
+   auto cap_reg = GetCapSource(inst, 1);
+-  if (!CheckCapForMemoryAccess(inst, cap_reg, state)) return;
++  if (!CheckCapForMemoryAccess(inst, cap_reg, state, /*is_store=*/true)) {
++    return;
++  }
+   uint64_t base_address = cap_reg->address();
+   int start = rv_vector->vstart();
+   int64_t segment_stride = GetInstructionSource<int64_t>(inst, 2);
+@@ -1319,7 +1352,9 @@ void VsSegmentIndexed(int index_width, const Instruction* inst) {
+   auto* state = static_cast<CheriotState*>(inst->state());
+   auto* rv_vector = state->rv_vector();
+   auto cap_reg = GetCapSource(inst, 1);
+-  if (!CheckCapForMemoryAccess(inst, cap_reg, state)) return;
++  if (!CheckCapForMemoryAccess(inst, cap_reg, state, /*is_store=*/true)) {
++    return;
++  }
+   uint64_t base_address = cap_reg->address();
+   int start = rv_vector->vstart();
+   auto src_mask_op = static_cast<RV32VectorSourceOperand*>(inst->Source(3));
+diff --git a/cheriot/test/riscv_cheriot_vector_memory_instructions_test.cc b/cheriot/test/riscv_cheriot_vector_memory_instructions_test.cc
+index 6ca5334..664ac52 100644
+--- a/cheriot/test/riscv_cheriot_vector_memory_instructions_test.cc
++++ b/cheriot/test/riscv_cheriot_vector_memory_instructions_test.cc
+@@ -49,6 +49,7 @@ using ::absl::Span;
+ using ::mpact::sim::cheriot::CheriotRegister;
+ using ::mpact::sim::cheriot::CheriotState;
+ using ::mpact::sim::cheriot::CheriotVectorState;
++using ::mpact::sim::cheriot::ExceptionCode;
+ using ::mpact::sim::generic::ImmediateOperand;
+ using ::mpact::sim::generic::Instruction;
+ using ::mpact::sim::generic::RegisterBase;
+@@ -145,6 +146,17 @@ class RiscVCheriotVInstructionsTest : public testing::Test {
+       vreg_[i] =
+           state_->GetRegister<RVVectorRegister>(absl::StrCat("v", i)).first;
+     }
++    state_->set_on_trap([this](bool is_interrupt, uint64_t trap_value,
++                               uint64_t exception_code, uint64_t epc,
++                               const Instruction* inst) {
++      trap_taken_ = true;
++      trap_is_interrupt_ = is_interrupt;
++      trap_value_ = trap_value;
++      trap_exception_code_ = exception_code;
++      trap_epc_ = epc;
++      trap_inst_ = inst;
++      return true;
++    });
+   }
+ 
+   ~RiscVCheriotVInstructionsTest() override {
+@@ -1340,6 +1352,69 @@ class RiscVCheriotVInstructionsTest : public testing::Test {
+     data_db->DecRef();
+   }
+ 
++  void ResetTrap() {
++    trap_taken_ = false;
++    trap_is_interrupt_ = false;
++    trap_value_ = 0;
++    trap_exception_code_ = 0;
++    trap_epc_ = 0;
++    trap_inst_ = nullptr;
++  }
++
++  void CheckStorePermissions(uint32_t expected_word) {
++    auto* clear_db = state_->db_factory()->Allocate<uint8_t>(64);
++    std::memset(clear_db->raw_ptr(), 0, clear_db->size<uint8_t>());
++    state_->DbgStoreMemory(kDataStoreAddress, clear_db);
++    clear_db->DecRef();
++
++    auto* check_db = state_->db_factory()->Allocate<uint32_t>(1);
++
++    // Read-only capability must trap with PermitStoreViolation and not write.
++    creg_[kRs1]->ResetMemoryRoot();
++    creg_[kRs1]->ClearPermissions(CheriotRegister::kPermitStore);
++    creg_[kRs1]->set_address(kDataStoreAddress);
++    ResetTrap();
++    instruction_->Execute(nullptr);
++    EXPECT_TRUE(trap_taken_);
++    EXPECT_FALSE(trap_is_interrupt_);
++    EXPECT_EQ(trap_exception_code_, CheriotState::kCheriExceptionCode);
++    EXPECT_EQ(trap_value_,
++              (kRs1 << 5) | static_cast<uint32_t>(
++                                ExceptionCode::kCapExPermitStoreViolation));
++    EXPECT_EQ(trap_epc_, instruction_->address());
++    EXPECT_EQ(trap_inst_, instruction_);
++    state_->DbgLoadMemory(kDataStoreAddress, check_db);
++    EXPECT_EQ(check_db->Get<uint32_t>(0), 0);
++
++    // Write-only capability must succeed without requiring PermitLoad.
++    creg_[kRs1]->ResetMemoryRoot();
++    creg_[kRs1]->ClearPermissions(CheriotRegister::kPermitLoad);
++    creg_[kRs1]->set_address(kDataStoreAddress);
++    ResetTrap();
++    instruction_->Execute(nullptr);
++    EXPECT_FALSE(trap_taken_);
++    EXPECT_FALSE(rv_vector_->vector_exception());
++    state_->DbgLoadMemory(kDataStoreAddress, check_db);
++    EXPECT_EQ(check_db->Get<uint32_t>(0), expected_word);
++    check_db->DecRef();
++  }
++
++  void CheckLoadWriteOnlyTraps() {
++    creg_[kRs1]->ResetMemoryRoot();
++    creg_[kRs1]->ClearPermissions(CheriotRegister::kPermitLoad);
++    creg_[kRs1]->set_address(kDataLoadAddress);
++    ResetTrap();
++    instruction_->Execute(nullptr);
++    EXPECT_TRUE(trap_taken_);
++    EXPECT_FALSE(trap_is_interrupt_);
++    EXPECT_EQ(trap_exception_code_, CheriotState::kCheriExceptionCode);
++    EXPECT_EQ(trap_value_,
++              (kRs1 << 5) | static_cast<uint32_t>(
++                                ExceptionCode::kCapExPermitLoadViolation));
++    EXPECT_EQ(trap_epc_, instruction_->address());
++    EXPECT_EQ(trap_inst_, instruction_);
++  }
++
+  protected:
+   CheriotRegister* creg_[32];
+   RVVectorRegister* vreg_[32];
+@@ -1348,6 +1423,12 @@ class RiscVCheriotVInstructionsTest : public testing::Test {
+   Instruction* child_instruction_;
+   TaggedFlatDemandMemory* memory_;
+   CheriotVectorState* rv_vector_;
++  bool trap_taken_ = false;
++  bool trap_is_interrupt_ = false;
++  uint64_t trap_value_ = 0;
++  uint64_t trap_exception_code_ = 0;
++  uint64_t trap_epc_ = 0;
++  const Instruction* trap_inst_ = nullptr;
+ };
+ 
+ // Test the vector configuration set instructions. There are three separate
+@@ -2012,4 +2093,200 @@ TEST_F(RiscVCheriotVInstructionsTest, VsSegmentIndexed64_32) {
+ TEST_F(RiscVCheriotVInstructionsTest, VsSegmentIndexed64_64) {
+   VectorStoreIndexedSegmentHelper<uint64_t, int64_t>();
+ }
++
++TEST_F(RiscVCheriotVInstructionsTest, VsStridedPermissions) {
++  ConfigureVectorUnit((kSewSettingsByByteSize[4] << 3) | 0b000, /*vlen=*/4);
++  AppendVectorRegisterOperands({kVs1}, {});
++  AppendRegisterOperands({kRs1Name, kRs2Name}, {});
++  AppendVectorRegisterOperands({kVmask}, {});
++  SetSemanticFunction(absl::bind_front(&VsStrided, /*element_width=*/4));
++  SetRegisterValues<int32_t>({{kRs2Name, 4}});
++  SetVectorRegisterValues<uint8_t>(
++      {{kVmaskName, Span<const uint8_t>(kA5Mask)}});
++  vreg_[kVs1]->data_buffer()->Set<uint32_t>(0, 0x11223344);
++  CheckStorePermissions(0x11223344);
++}
++
++TEST_F(RiscVCheriotVInstructionsTest, VsmPermissions) {
++  ConfigureVectorUnit(0b000, /*vlen=*/32);
++  AppendVectorRegisterOperands({kVs1}, {});
++  AppendRegisterOperands({kRs1Name}, {});
++  SetSemanticFunction(&Vsm);
++  vreg_[kVs1]->data_buffer()->Set<uint32_t>(0, 0xa55a1234);
++  CheckStorePermissions(0xa55a1234);
++}
++
++TEST_F(RiscVCheriotVInstructionsTest, VsIndexedPermissions) {
++  ConfigureVectorUnit((kSewSettingsByByteSize[4] << 3) | 0b000, /*vlen=*/4);
++  AppendVectorRegisterOperands({kVs1}, {});
++  AppendRegisterOperands({kRs1Name}, {});
++  AppendVectorRegisterOperands({kVs2, kVmask}, {});
++  SetSemanticFunction(absl::bind_front(&VsIndexed, /*index_width=*/4));
++  SetVectorRegisterValues<uint8_t>(
++      {{kVmaskName, Span<const uint8_t>(kA5Mask)}});
++  vreg_[kVs1]->data_buffer()->Set<uint32_t>(0, 0x22334455);
++  for (int i = 0; i < 4; i++) {
++    vreg_[kVs2]->data_buffer()->Set<int32_t>(i, i * 4);
++  }
++  CheckStorePermissions(0x22334455);
++}
++
++TEST_F(RiscVCheriotVInstructionsTest, VsRegisterPermissions) {
++  ConfigureVectorUnit(0b000, /*vlen=*/32);
++  AppendVectorRegisterOperands({kVs1}, {});
++  AppendRegisterOperands({kRs1Name}, {});
++  SetSemanticFunction(absl::bind_front(&VsRegister, /*num_regs=*/1));
++  vreg_[kVs1]->data_buffer()->Set<uint32_t>(0, 0x33445566);
++  CheckStorePermissions(0x33445566);
++}
++
++TEST_F(RiscVCheriotVInstructionsTest, VsSegmentPermissions) {
++  ConfigureVectorUnit((kSewSettingsByByteSize[4] << 3) | 0b000, /*vlen=*/4);
++  AppendVectorRegisterOperands({kVs1}, {});
++  AppendRegisterOperands({kRs1Name}, {});
++  AppendVectorRegisterOperands({kVmask}, {});
++  AppendRegisterOperands({kRs3Name}, {});
++  SetSemanticFunction(absl::bind_front(&VsSegment, /*element_width=*/4));
++  SetRegisterValues<int32_t>({{kRs3Name, 1}});
++  SetVectorRegisterValues<uint8_t>(
++      {{kVmaskName, Span<const uint8_t>(kA5Mask)}});
++  vreg_[kVs1]->data_buffer()->Set<uint32_t>(0, 0x44556677);
++  vreg_[kVs1 + 1]->data_buffer()->Set<uint32_t>(0, 0x8899aabb);
++  CheckStorePermissions(0x44556677);
++}
++
++TEST_F(RiscVCheriotVInstructionsTest, VsSegmentStridedPermissions) {
++  ConfigureVectorUnit((kSewSettingsByByteSize[4] << 3) | 0b000, /*vlen=*/4);
++  AppendVectorRegisterOperands({kVs1}, {});
++  AppendRegisterOperands({kRs1Name, kRs2Name}, {});
++  AppendVectorRegisterOperands({kVmask}, {});
++  AppendRegisterOperands({kRs3Name}, {});
++  SetSemanticFunction(absl::bind_front(&VsSegmentStrided, /*element_width=*/4));
++  SetRegisterValues<int32_t>({{kRs2Name, 8}, {kRs3Name, 1}});
++  SetVectorRegisterValues<uint8_t>(
++      {{kVmaskName, Span<const uint8_t>(kA5Mask)}});
++  vreg_[kVs1]->data_buffer()->Set<uint32_t>(0, 0x55667788);
++  vreg_[kVs1 + 1]->data_buffer()->Set<uint32_t>(0, 0x99aabbcc);
++  CheckStorePermissions(0x55667788);
++}
++
++TEST_F(RiscVCheriotVInstructionsTest, VsSegmentIndexedPermissions) {
++  ConfigureVectorUnit((kSewSettingsByByteSize[4] << 3) | 0b000, /*vlen=*/4);
++  AppendVectorRegisterOperands({kVs1}, {});
++  AppendRegisterOperands({kRs1Name}, {});
++  AppendVectorRegisterOperands({kVs2, kVmask}, {});
++  AppendRegisterOperands({kRs3Name}, {});
++  SetSemanticFunction(absl::bind_front(&VsSegmentIndexed, /*index_width=*/4));
++  SetRegisterValues<int32_t>({{kRs3Name, 1}});
++  SetVectorRegisterValues<uint8_t>(
++      {{kVmaskName, Span<const uint8_t>(kA5Mask)}});
++  vreg_[kVs1]->data_buffer()->Set<uint32_t>(0, 0x66778899);
++  vreg_[kVs1 + 1]->data_buffer()->Set<uint32_t>(0, 0xaabbccdd);
++  for (int i = 0; i < 4; i++) {
++    vreg_[kVs2]->data_buffer()->Set<int32_t>(i, i * 8);
++  }
++  CheckStorePermissions(0x66778899);
++}
++
++TEST_F(RiscVCheriotVInstructionsTest, VlStridedWriteOnlyTraps) {
++  ConfigureVectorUnit((kSewSettingsByByteSize[4] << 3) | 0b000, /*vlen=*/4);
++  AppendRegisterOperands({kRs1Name, kRs2Name}, {});
++  AppendVectorRegisterOperands({kVmask}, {});
++  SetSemanticFunction(absl::bind_front(&VlStrided, /*element_width=*/4));
++  SetChildInstruction();
++  SetChildSemanticFunction(&VlChild);
++  AppendVectorRegisterOperands(child_instruction_, {}, {kVd});
++  SetRegisterValues<int32_t>({{kRs2Name, 4}});
++  SetVectorRegisterValues<uint8_t>(
++      {{kVmaskName, Span<const uint8_t>(kA5Mask)}});
++  CheckLoadWriteOnlyTraps();
++}
++
++TEST_F(RiscVCheriotVInstructionsTest, VlmWriteOnlyTraps) {
++  ConfigureVectorUnit(0b000, /*vlen=*/32);
++  AppendRegisterOperands({kRs1Name}, {});
++  SetSemanticFunction(&Vlm);
++  SetChildInstruction();
++  SetChildSemanticFunction(&VlChild);
++  AppendVectorRegisterOperands(child_instruction_, {}, {kVd});
++  CheckLoadWriteOnlyTraps();
++}
++
++TEST_F(RiscVCheriotVInstructionsTest, VlIndexedWriteOnlyTraps) {
++  ConfigureVectorUnit((kSewSettingsByByteSize[4] << 3) | 0b000, /*vlen=*/4);
++  AppendRegisterOperands({kRs1Name}, {});
++  AppendVectorRegisterOperands({kVs2, kVmask}, {});
++  SetSemanticFunction(absl::bind_front(&VlIndexed, /*index_width=*/4));
++  SetChildInstruction();
++  SetChildSemanticFunction(&VlChild);
++  AppendVectorRegisterOperands(child_instruction_, {}, {kVd});
++  SetVectorRegisterValues<uint8_t>(
++      {{kVmaskName, Span<const uint8_t>(kA5Mask)}});
++  for (int i = 0; i < 4; i++) {
++    vreg_[kVs2]->data_buffer()->Set<int32_t>(i, i * 4);
++  }
++  CheckLoadWriteOnlyTraps();
++}
++
++TEST_F(RiscVCheriotVInstructionsTest, VlRegisterWriteOnlyTraps) {
++  ConfigureVectorUnit(0b000, /*vlen=*/32);
++  AppendRegisterOperands({kRs1Name}, {});
++  SetSemanticFunction(
++      absl::bind_front(&VlRegister, /*num_regs=*/1, /*element_width=*/1));
++  SetChildInstruction();
++  SetChildSemanticFunction(&VlChild);
++  AppendVectorRegisterOperands(child_instruction_, {}, {kVd});
++  CheckLoadWriteOnlyTraps();
++}
++
++TEST_F(RiscVCheriotVInstructionsTest, VlSegmentWriteOnlyTraps) {
++  ConfigureVectorUnit((kSewSettingsByByteSize[4] << 3) | 0b000, /*vlen=*/4);
++  AppendRegisterOperands({kRs1Name}, {});
++  AppendVectorRegisterOperands({kVmask}, {});
++  AppendRegisterOperands({kRs3Name}, {});
++  SetSemanticFunction(absl::bind_front(&VlSegment, /*element_width=*/4));
++  SetChildInstruction();
++  SetChildSemanticFunction(
++      absl::bind_front(&VlSegmentChild, /*element_width=*/4));
++  AppendVectorRegisterOperands(child_instruction_, {}, {kVd});
++  SetRegisterValues<int32_t>({{kRs3Name, 1}});
++  SetVectorRegisterValues<uint8_t>(
++      {{kVmaskName, Span<const uint8_t>(kA5Mask)}});
++  CheckLoadWriteOnlyTraps();
++}
++
++TEST_F(RiscVCheriotVInstructionsTest, VlSegmentStridedWriteOnlyTraps) {
++  ConfigureVectorUnit((kSewSettingsByByteSize[4] << 3) | 0b000, /*vlen=*/4);
++  AppendRegisterOperands({kRs1Name, kRs2Name}, {});
++  AppendVectorRegisterOperands({kVmask}, {});
++  AppendRegisterOperands({kRs3Name}, {});
++  SetSemanticFunction(absl::bind_front(&VlSegmentStrided, /*element_width=*/4));
++  SetChildInstruction();
++  SetChildSemanticFunction(
++      absl::bind_front(&VlSegmentChild, /*element_width=*/4));
++  AppendVectorRegisterOperands(child_instruction_, {}, {kVd});
++  SetRegisterValues<int32_t>({{kRs2Name, 8}, {kRs3Name, 1}});
++  SetVectorRegisterValues<uint8_t>(
++      {{kVmaskName, Span<const uint8_t>(kA5Mask)}});
++  CheckLoadWriteOnlyTraps();
++}
++
++TEST_F(RiscVCheriotVInstructionsTest, VlSegmentIndexedWriteOnlyTraps) {
++  ConfigureVectorUnit((kSewSettingsByByteSize[4] << 3) | 0b000, /*vlen=*/4);
++  AppendRegisterOperands({kRs1Name}, {});
++  AppendVectorRegisterOperands({kVs2, kVmask}, {});
++  AppendRegisterOperands({kRs3Name}, {});
++  SetSemanticFunction(absl::bind_front(&VlSegmentIndexed, /*index_width=*/4));
++  SetChildInstruction();
++  SetChildSemanticFunction(
++      absl::bind_front(&VlSegmentChild, /*element_width=*/4));
++  AppendVectorRegisterOperands(child_instruction_, {}, {kVd});
++  SetRegisterValues<int32_t>({{kRs3Name, 1}});
++  SetVectorRegisterValues<uint8_t>(
++      {{kVmaskName, Span<const uint8_t>(kA5Mask)}});
++  for (int i = 0; i < 4; i++) {
++    vreg_[kVs2]->data_buffer()->Set<int32_t>(i, i * 8);
++  }
++  CheckLoadWriteOnlyTraps();
++}
+ }  // namespace

@@ -234,7 +234,7 @@
   "moduleExtensions": {
     "//rules:extensions.bzl%coralnpu_deps_ext": {
       "general": {
-        "bzlTransitiveDigest": "Wc+2P5b3uc8sP3Ld29PnbqhB3x3XHxJH7+5GY60RTNY=",
+        "bzlTransitiveDigest": "jYUDn4MrhyqdY65NVzOkuZqJPDH+HscAYWiDLd1XOKk=",
         "usagesDigest": "1CqV4EO7uDyVS9gQSAvjLugLlCTYAZrVJ16YUY5hgpI=",
         "recordedInputs": [
           "REPO_MAPPING:,bazel_tools bazel_tools",
@@ -434,6 +434,34 @@
               ]
             }
           },
+          "mpact-riscv": {
+            "repoRuleId": "@@bazel_tools//tools/build_defs/repo:http.bzl%http_archive",
+            "attributes": {
+              "sha256": "52e3850c52439f8aa314265878ab12372416189bb2ce594d4259123efe087f80",
+              "strip_prefix": "mpact-riscv-3351913edacf2d1d0255190b00b9902a9552debe",
+              "url": "https://github.com/google/mpact-riscv/archive/3351913edacf2d1d0255190b00b9902a9552debe.tar.gz"
+            }
+          },
+          "mpact-cheriot": {
+            "repoRuleId": "@@bazel_tools//tools/build_defs/repo:http.bzl%http_archive",
+            "attributes": {
+              "sha256": "6bfec055e4c9d4f9a757d17c9c7bd7a0c6cc05f0cbbf765f504e55c56dca5c0f",
+              "strip_prefix": "mpact-cheriot-bfd53d8763fac116228af37eee12f83eff49b97a",
+              "url": "https://github.com/google/mpact-cheriot/archive/bfd53d8763fac116228af37eee12f83eff49b97a.tar.gz",
+              "patches": [
+                "@@//third_party/mpact_cheriot:0000-trap-missing-csr.patch",
+                "@@//third_party/mpact_cheriot:0001-check-kpermitstore.patch",
+                "@@//third_party/mpact_cheriot:0002-fix-nan-box-writecapint.patch",
+                "@@//third_party/mpact_cheriot:0003-fix-vsetvl-nanbox-cs1.patch",
+                "@@//third_party/mpact_cheriot:0004-add-bf16-instructions.patch",
+                "@@//third_party/mpact_cheriot:0005-add-mstatus-vs-ms-csr.patch",
+                "@@//third_party/mpact_cheriot:0006-add-zvt-v04-support.patch"
+              ],
+              "patch_args": [
+                "-p1"
+              ]
+            }
+          },
           "coralnpu_mpact": {
             "repoRuleId": "@@bazel_tools//tools/build_defs/repo:http.bzl%http_archive",
             "attributes": {
@@ -466,7 +494,8 @@
               "strip_prefix": "mpact-sim-11dfe5a8e841358b41e012bab1fc2fe18a229728",
               "url": "https://github.com/google/mpact-sim/archive/11dfe5a8e841358b41e012bab1fc2fe18a229728.tar.gz",
               "patches": [
-                "@@//third_party/patches:mpact_sim_isa_includes.patch"
+                "@@//third_party/patches:mpact_sim_isa_includes.patch",
+                "@@//third_party/patches:mpact_sim_fp_helpers.patch"
               ],
               "patch_args": [
                 "-p1"
@@ -480,7 +509,8 @@
               "strip_prefix": "mpact-sim-11dfe5a8e841358b41e012bab1fc2fe18a229728",
               "url": "https://github.com/google/mpact-sim/archive/11dfe5a8e841358b41e012bab1fc2fe18a229728.tar.gz",
               "patches": [
-                "@@//third_party/patches:mpact_sim_isa_includes.patch"
+                "@@//third_party/patches:mpact_sim_isa_includes.patch",
+                "@@//third_party/patches:mpact_sim_fp_helpers.patch"
               ],
               "patch_args": [
                 "-p1"

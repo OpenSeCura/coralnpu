@@ -1,0 +1,1461 @@
+diff --git a/cheriot/BUILD b/cheriot/BUILD
+index e430887..1ea6bea 100644
+--- a/cheriot/BUILD
++++ b/cheriot/BUILD
+@@ -215,10 +215,11 @@ cc_library(
+     deps = [
+         ":cheriot_state",
+         ":instruction_helpers",
+-        "@abseil-cpp//absl/functional:bind_front",
++        "@abseil-cpp//absl/log",
+         "@mpact-riscv//riscv:riscv_fp_state",
+         "@mpact-riscv//riscv:riscv_state",
+         "@mpact-sim//mpact/sim/generic:arch_state",
++        "@mpact-sim//mpact/sim/generic:fp_helpers",
+         "@mpact-sim//mpact/sim/generic:instruction",
+         "@mpact-sim//mpact/sim/generic:type_helpers",
+     ],
+@@ -316,13 +317,8 @@ cc_library(
+         ":cheriot_vector_state",
+         ":instruction_helpers",
+         "@abseil-cpp//absl/log",
+-        "@abseil-cpp//absl/status",
+-        "@abseil-cpp//absl/strings",
+-        "@abseil-cpp//absl/strings:str_format",
+         "@mpact-riscv//riscv:riscv_fp_state",
+-        "@mpact-riscv//riscv:riscv_state",
+-        "@mpact-sim//mpact/sim/generic:arch_state",
+-        "@mpact-sim//mpact/sim/generic:core",
++        "@mpact-sim//mpact/sim/generic:fp_helpers",
+         "@mpact-sim//mpact/sim/generic:instruction",
+         "@mpact-sim//mpact/sim/generic:type_helpers",
+     ],
+diff --git a/cheriot/riscv_cheriot_f.bin_fmt b/cheriot/riscv_cheriot_f.bin_fmt
+index f2f5741..1d2239b 100644
+--- a/cheriot/riscv_cheriot_f.bin_fmt
++++ b/cheriot/riscv_cheriot_f.bin_fmt
+@@ -40,4 +40,11 @@ instruction group RiscVFInst32[32] : Inst32Format {
+   fcvt_sw  : RType  : func7 == 0b110'1000, rs2 == 0, opcode == 0b101'0011;
+   fcvt_swu : RType  : func7 == 0b110'1000, rs2 == 1, opcode == 0b101'0011;
+   fmv_wx   : RType  : func7 == 0b111'1000, rs2 == 0, func3 == 0b000, opcode == 0b101'0011;
++  // Zfbfmin (and shared 16-bit FP load/store/move) instructions.
++  flh         : IType : func3 == 0b001, opcode == 0b000'0111;
++  fsh         : SType : func3 == 0b001, opcode == 0b010'0111;
++  fcvt_s_bf16 : RType : func7 == 0b010'0000, rs2 == 0b00110, opcode == 0b101'0011;
++  fcvt_bf16_s : RType : func7 == 0b010'0010, rs2 == 0b01000, opcode == 0b101'0011;
++  fmv_xh      : RType : func7 == 0b111'0010, rs2 == 0, func3 == 0b000, opcode == 0b101'0011;
++  fmv_hx      : RType : func7 == 0b111'1010, rs2 == 0, func3 == 0b000, opcode == 0b101'0011;
+ };
+diff --git a/cheriot/riscv_cheriot_f.isa b/cheriot/riscv_cheriot_f.isa
+index 2518f97..68f7eba 100644
+--- a/cheriot/riscv_cheriot_f.isa
++++ b/cheriot/riscv_cheriot_f.isa
+@@ -128,5 +128,30 @@ slot riscv_cheriot_f {
+       resources: { next_pc, frs1 : rd[0..]},
+       semfunc: "&RV32::RiscVFClass",
+       disasm: "fclass", "%rd, %frs1";
++    // Zfbfmin (and shared 16-bit FP load/store/move) instructions.
++    flh{(: cs1, I_imm12 : ), (: : frd)},
++      resources: { next_pc, cs1 : frd[0..]},
++      semfunc: "&RiscVFLh", "&RiscVIFlhChild",
++      disasm: "flh", "%frd, %I_imm12(%cs1)";
++    fsh{: cs1, S_imm12, frs2},
++      resources: { next_pc, cs1, frs2},
++      semfunc: "&RV32::RiscVFSh",
++      disasm: "fsh", "%frs2, %S_imm12(%cs1)";
++    fcvt_s_bf16{: frs1, rm : frd, fflags},
++      resources: TwoOp,
++      semfunc: "&RiscVFCvtSBf16",
++      disasm: "fcvt.s.bf16", "%frd, %frs1";
++    fcvt_bf16_s{: frs1, rm : frd, fflags},
++      resources: TwoOp,
++      semfunc: "&RiscVFCvtBf16S",
++      disasm: "fcvt.bf16.s", "%frd, %frs1";
++    fmv_xh{: frs1 : rd},
++      resources: { next_pc, frs1 : rd[0..]},
++      disasm: "fmv.x.h", "%rd, %frs1",
++      semfunc: "&RV32::RiscVFMvxh";
++    fmv_hx{: rs1 : frd},
++      resources: { next_pc, rs1 : frd[0..]},
++      disasm: "fmv.h.x", "%frd, %rs1",
++      semfunc: "&RiscVFMvhx";
+   }
+ }
+\ No newline at end of file
+diff --git a/cheriot/riscv_cheriot_f_instructions.cc b/cheriot/riscv_cheriot_f_instructions.cc
+index 1bf82ae..d4f4e7e 100644
+--- a/cheriot/riscv_cheriot_f_instructions.cc
++++ b/cheriot/riscv_cheriot_f_instructions.cc
+@@ -20,9 +20,11 @@
+ #include <limits>
+ #include <type_traits>
+ 
++#include "absl/log/log.h"
+ #include "cheriot/cheriot_register.h"
+ #include "cheriot/cheriot_state.h"
+ #include "cheriot/riscv_cheriot_instruction_helpers.h"
++#include "mpact/sim/generic/fp_helpers.h"
+ #include "mpact/sim/generic/register.h"
+ #include "mpact/sim/generic/type_helpers.h"
+ #include "riscv//riscv_fp_info.h"
+@@ -128,25 +130,28 @@ static inline T CanonicalizeNaN(T value) {
+   return *reinterpret_cast<T*>(&nan_value);
+ }
+ 
++template <typename T>
++static inline void RVFlChild(const Instruction* instruction) {
++  LoadContext* context = static_cast<LoadContext*>(instruction->context());
++  auto value = context->value_db->Get<T>(0);
++  WriteNaNBoxedFp<FPRegister::ValueType, T>(instruction, 0, value);
++}
++
+ }  // namespace internal
+ 
+ // Load child instruction.
+ void RiscVIFlwChild(const Instruction* instruction) {
+-  LoadContext* context = static_cast<LoadContext*>(instruction->context());
+-  auto value = context->value_db->Get<FPUInt>(0);
+-  auto* reg =
+-      static_cast<generic::RegisterDestinationOperand<FPRegister::ValueType>*>(
+-          instruction->Destination(0))
+-          ->GetRegister();
+-  if (sizeof(FPRegister::ValueType) > sizeof(FPUInt)) {
+-    // NaN box the loaded value.
+-    auto reg_value = std::numeric_limits<FPRegister::ValueType>::max();
+-    reg_value <<= sizeof(FPUInt) * 8;
+-    reg_value |= value;
+-    reg->data_buffer()->Set<FPRegister::ValueType>(0, reg_value);
+-    return;
+-  }
+-  reg->data_buffer()->Set<FPRegister::ValueType>(0, value);
++  internal::RVFlChild<FPUInt>(instruction);
++}
++
++void RiscVFLh(const Instruction* instruction) {
++  auto* state = static_cast<CheriotState*>(instruction->state());
++  if (state->mstatus()->fs() == 0) return;
++  RVCheriotLoad<CheriotRegister, uint16_t>(instruction);
++}
++
++void RiscVIFlhChild(const Instruction* instruction) {
++  internal::RVFlChild<uint16_t>(instruction);
+ }
+ 
+ // Basic arithmetic instructions.
+@@ -329,6 +334,50 @@ void RiscVFMvwx(const Instruction* instruction) {
+       instruction, [](uint32_t a) -> uint32_t { return a; });
+ }
+ 
++// Half-precision / BFloat16 move from integer to fp register file (NaN-boxed).
++void RiscVFMvhx(const Instruction* instruction) {
++  uint16_t value = generic::GetInstructionSource<uint16_t>(instruction, 0);
++  WriteNaNBoxedFp<FPRegister::ValueType, uint16_t>(instruction, 0, value);
++}
++
++// Convert scalar BFloat16 in frs1 to single-precision float in frd.
++void RiscVFCvtSBf16(const Instruction* instruction) {
++  auto* state = static_cast<CheriotState*>(instruction->state());
++  uint32_t rm_raw = generic::GetInstructionSource<uint32_t>(instruction, 1);
++  if (!ResolveFPRoundingMode(rm_raw, state->rv_fp()).has_value()) {
++    LOG(ERROR) << "RiscVFCvtSBf16: Invalid rounding mode (" << rm_raw << ")";
++    return;
++  }
++  uint64_t raw = generic::GetInstructionSource<uint64_t>(instruction, 0);
++  auto res = generic::Bf16ToF32(UnboxBf16(raw));
++  WriteNaNBoxedFp<FPRegister::ValueType, uint32_t>(instruction, 0, res.value);
++  if (res.fflags != 0) {
++    auto* flag_db = instruction->Destination(1)->AllocateDataBuffer();
++    flag_db->Set<uint32_t>(0, res.fflags);
++    flag_db->Submit();
++  }
++}
++
++// Convert scalar single-precision float in frs1 to BFloat16 in frd.
++void RiscVFCvtBf16S(const Instruction* instruction) {
++  auto* state = static_cast<CheriotState*>(instruction->state());
++  uint32_t rm_raw = generic::GetInstructionSource<uint32_t>(instruction, 1);
++  auto rm = ResolveFPRoundingMode(rm_raw, state->rv_fp());
++  if (!rm.has_value()) {
++    LOG(ERROR) << "RiscVFCvtBf16S: Invalid rounding mode (" << rm_raw << ")";
++    return;
++  }
++  uint64_t raw = generic::GetInstructionSource<uint64_t>(instruction, 0);
++  auto res = generic::F32ToBf16(UnboxF32(raw),
++                                static_cast<generic::IeeeRoundingMode>(*rm));
++  WriteNaNBoxedFp<FPRegister::ValueType, uint16_t>(instruction, 0, res.value);
++  if (res.fflags != 0) {
++    auto* flag_db = instruction->Destination(1)->AllocateDataBuffer();
++    flag_db->Set<uint32_t>(0, res.fflags);
++    flag_db->Submit();
++  }
++}
++
+ namespace RV32 {
+ 
+ using XRegister = CheriotRegister;
+@@ -341,6 +390,12 @@ void RiscVFSw(const Instruction* instruction) {
+   RVCheriotStore<CheriotRegister, int32_t>(instruction);
+ }
+ 
++void RiscVFSh(const Instruction* instruction) {
++  auto* state = static_cast<CheriotState*>(instruction->state());
++  if (state->mstatus()->fs() == 0) return;
++  RVCheriotStore<CheriotRegister, uint16_t>(instruction);
++}
++
+ // Single precision conversion instructions.
+ 
+ // Convert float to signed 32 bit integer.
+@@ -360,6 +415,13 @@ void RiscVFMvxw(const Instruction* instruction) {
+                                                 [](int32_t a) { return a; });
+ }
+ 
++// Half-precision / BFloat16 move to integer register file, sign-extending
++// bit 15.
++void RiscVFMvxh(const Instruction* instruction) {
++  RVCheriotUnaryOp<XRegister, int32_t, int16_t>(
++      instruction, [](int16_t a) { return static_cast<int32_t>(a); });
++}
++
+ // Single precision compare equal.
+ void RiscVFCmpeq(const Instruction* instruction) {
+   internal::RVFCmpeq<XRegister>(instruction);
+diff --git a/cheriot/riscv_cheriot_f_instructions.h b/cheriot/riscv_cheriot_f_instructions.h
+index 3338227..5e03b1d 100644
+--- a/cheriot/riscv_cheriot_f_instructions.h
++++ b/cheriot/riscv_cheriot_f_instructions.h
+@@ -37,6 +37,9 @@ void RiscVFMul(const Instruction* instruction);
+ void RiscVFDiv(const Instruction* instruction);
+ // Single precision load child instruction takes a single destination operand.
+ void RiscVIFlwChild(const Instruction* instruction);
++// Half-precision / BFloat16 load parent and child instructions.
++void RiscVFLh(const Instruction* instruction);
++void RiscVIFlhChild(const Instruction* instruction);
+ // Single precision square root takes 2 source operands, the source register
+ // and the rounding mode, and 1 destination register operand.
+ void RiscVFSqrt(const Instruction* instruction);
+@@ -64,6 +67,10 @@ void RiscVFCvtSl(const Instruction* instruction);
+ void RiscVFCvtSlu(const Instruction* instruction);
+ // The move instruction takes a single register source operand and a single
+ void RiscVFMvwx(const Instruction* instruction);
++// Half-precision / BFloat16 move and scalar Zfbfmin conversion instructions.
++void RiscVFMvhx(const Instruction* instruction);
++void RiscVFCvtSBf16(const Instruction* instruction);
++void RiscVFCvtBf16S(const Instruction* instruction);
+ 
+ namespace RV32 {
+ 
+@@ -71,6 +78,8 @@ namespace RV32 {
+ // register, source operand 1 is the offset, while source operand 2 is the value
+ // to be stored referred to by rs2.
+ void RiscVFSw(const Instruction* instruction);
++// Store 16-bit floating-point value from the low 16 bits of frs2.
++void RiscVFSh(const Instruction* instruction);
+ // Single precision load child instruction takes a single destination operand.
+ // The single precision conversion instructions each take 1 source register
+ // operand, the rounding mode, and 1 destination register operand.
+@@ -79,6 +88,7 @@ void RiscVFCvtWus(const Instruction* instruction);
+ // The move instruction takes a single register source operand and a single
+ // destination register operand.
+ void RiscVFMvxw(const Instruction* instruction);
++void RiscVFMvxh(const Instruction* instruction);
+ // The single precision compare instructions take 2 source register operands
+ // and a single destination register operand.
+ void RiscVFCmpeq(const Instruction* instruction);
+diff --git a/cheriot/riscv_cheriot_instruction_helpers.h b/cheriot/riscv_cheriot_instruction_helpers.h
+index 4b741e5..e943eab 100644
+--- a/cheriot/riscv_cheriot_instruction_helpers.h
++++ b/cheriot/riscv_cheriot_instruction_helpers.h
+@@ -22,6 +22,7 @@
+ #include <cstring>
+ #include <functional>
+ #include <limits>
++#include <optional>
+ #include <tuple>
+ #include <type_traits>
+ 
+@@ -546,6 +547,45 @@ inline void WriteNaNBoxedFp(const Instruction* instruction, int dest_idx,
+   reg->data_buffer()->template Set<Result>(0, dest_value);
+ }
+ 
++inline constexpr uint64_t kF32NaNBoxMask = 0xffff'ffff'0000'0000ULL;
++inline constexpr uint32_t kF32CanonicalQNaN = 0x7fc0'0000U;
++inline constexpr uint64_t kBf16NaNBoxMask = 0xffff'ffff'ffff'0000ULL;
++inline constexpr uint16_t kBf16CanonicalQNaN = 0x7fc0U;
++
++// Extracts a NaN-boxed 32-bit float bit pattern from a 64-bit FP register,
++// returning canonical quiet NaN if bits [63:32] are not all ones. Preserves
++// signaling NaN bit patterns without host FPU quieting.
++inline uint32_t UnboxF32(uint64_t reg_val) {
++  return ((reg_val & kF32NaNBoxMask) == kF32NaNBoxMask)
++             ? static_cast<uint32_t>(reg_val)
++             : kF32CanonicalQNaN;
++}
++
++// Extracts a NaN-boxed 16-bit BFloat16 payload from a 64-bit FP register,
++// returning canonical quiet NaN (0x7fc0) if bits [63:16] are not all ones.
++inline uint16_t UnboxBf16(uint64_t reg_val) {
++  return ((reg_val & kBf16NaNBoxMask) == kBf16NaNBoxMask)
++             ? static_cast<uint16_t>(reg_val)
++             : kBf16CanonicalQNaN;
++}
++
++// Resolves an instruction rounding-mode field (0..4 static or 7 dynamic) to a
++// validated RISC-V rounding mode in [0, 4], returning std::nullopt for reserved
++// modes (5, 6) or an invalid dynamic `frm`.
++inline std::optional<uint32_t> ResolveFPRoundingMode(
++    uint32_t rm_value, const riscv::RiscVFPState* rv_fp) {
++  if (rm_value == *FPRoundingMode::kDynamic) {
++    if (rv_fp == nullptr || !rv_fp->rounding_mode_valid()) {
++      return std::nullopt;
++    }
++    rm_value = *rv_fp->GetRoundingMode();
++  }
++  if (rm_value > *FPRoundingMode::kRoundToNearestTiesToMax) {
++    return std::nullopt;
++  }
++  return rm_value;
++}
++
+ // Generic helper function for binary instructions with NaN boxing. This is
+ // used for those instructions that produce results in fp registers, but are
+ // not really executing an fp operation that requires rounding.
+diff --git a/cheriot/riscv_cheriot_vector_fp.bin_fmt b/cheriot/riscv_cheriot_vector_fp.bin_fmt
+index d8354ad..2decc04 100644
+--- a/cheriot/riscv_cheriot_vector_fp.bin_fmt
++++ b/cheriot/riscv_cheriot_vector_fp.bin_fmt
+@@ -87,6 +87,8 @@ instruction group RiscVVFPInst32[32] : Inst32Format {
+   vfwmul_vf   : VArith : func6 == 0b111'000, func3 == 0b101, opcode == 0b101'0111;
+   vfwmacc_vv  : VArith : func6 == 0b111'100, func3 == 0b001, opcode == 0b101'0111;
+   vfwmacc_vf  : VArith : func6 == 0b111'100, func3 == 0b101, opcode == 0b101'0111;
++  vfwmaccbf16_vv : VArith : func6 == 0b111'011, func3 == 0b001, opcode == 0b101'0111;
++  vfwmaccbf16_vf : VArith : func6 == 0b111'011, func3 == 0b101, opcode == 0b101'0111;
+   vfwnmacc_vv : VArith : func6 == 0b111'101, func3 == 0b001, opcode == 0b101'0111;
+   vfwnmacc_vf : VArith : func6 == 0b111'101, func3 == 0b101, opcode == 0b101'0111;
+   vfwmsac_vv  : VArith : func6 == 0b111'110, func3 == 0b001, opcode == 0b101'0111;
+@@ -113,6 +115,7 @@ instruction group RiscVVFPInst32[32] : Inst32Format {
+   vfwcvt_f_xu_v    : VArith : func6 == 0b010'010, vs1 == 0b01010, func3 == 0b001, opcode == 0b101'0111;
+   vfwcvt_f_x_v     : VArith : func6 == 0b010'010, vs1 == 0b01011, func3 == 0b001, opcode == 0b101'0111;
+   vfwcvt_f_f_v     : VArith : func6 == 0b010'010, vs1 == 0b01100, func3 == 0b001, opcode == 0b101'0111;
++  vfwcvtbf16_f_f_v : VArith : func6 == 0b010'010, vs1 == 0b01101, func3 == 0b001, opcode == 0b101'0111;
+   vfwcvt_rtz_xu_f_v: VArith : func6 == 0b010'010, vs1 == 0b01110, func3 == 0b001, opcode == 0b101'0111;
+   vfwcvt_rtz_x_f_v : VArith : func6 == 0b010'010, vs1 == 0b01111, func3 == 0b001, opcode == 0b101'0111;
+ 
+@@ -124,6 +127,7 @@ instruction group RiscVVFPInst32[32] : Inst32Format {
+   vfncvt_rod_f_f_w : VArith : func6 == 0b010'010, vs1 == 0b10101, func3 == 0b001, opcode == 0b101'0111;
+   vfncvt_rtz_xu_f_w: VArith : func6 == 0b010'010, vs1 == 0b10110, func3 == 0b001, opcode == 0b101'0111;
+   vfncvt_rtz_x_f_w : VArith : func6 == 0b010'010, vs1 == 0b10111, func3 == 0b001, opcode == 0b101'0111;
++  vfncvtbf16_f_f_w : VArith : func6 == 0b010'010, vs1 == 0b11101, func3 == 0b001, opcode == 0b101'0111;
+ 
+   // VFUNARY1  vv: VArith : func6 == 0b010'011, func3 == 0b001, opcode == 0b101'0111;
+   vfsqrt_v  : VArith : func6 == 0b010'011, vs1 == 0b00000, func3 == 0b001, opcode == 0b101'0111;
+diff --git a/cheriot/riscv_cheriot_vector_fp.isa b/cheriot/riscv_cheriot_vector_fp.isa
+index 867df70..852f7ea 100644
+--- a/cheriot/riscv_cheriot_vector_fp.isa
++++ b/cheriot/riscv_cheriot_vector_fp.isa
+@@ -235,6 +235,12 @@ slot riscv_cheriot_vector_fp {
+     vfwmacc_vf{: vs2, fs1, vd, vmask: vd},
+       disasm: "vfwmacc.vf", "%vd, %vs2, %fs1, %vmask",
+       semfunc: "&Vfwmacc";
++    vfwmaccbf16_vv{: vs2, vs1, vd, vmask: vd, fflags},
++      disasm: "vfwmaccbf16.vv", "%vd, %vs1, %vs2, %vmask",
++      semfunc: "&Vfwmaccbf16";
++    vfwmaccbf16_vf{: vs2, fs1, vd, vmask: vd, fflags},
++      disasm: "vfwmaccbf16.vf", "%vd, %fs1, %vs2, %vmask",
++      semfunc: "&Vfwmaccbf16";
+     vfwnmacc_vv{: vs2, vs1, vd, vmask: vd},
+       disasm: "vfwnmacc.vv", "%vd, %vs2, %vs1, %vmask",
+       semfunc: "&Vfwnmacc";
+@@ -295,6 +301,9 @@ slot riscv_cheriot_vector_fp {
+     vfwcvt_f_f_v{: vs2, vmask: vd},
+       disasm: "vfwcvt.f.f.v", "%vd, %vs2, %vmask",
+       semfunc: "&Vfwcvtffv";
++    vfwcvtbf16_f_f_v{: vs2, vmask: vd, fflags},
++      disasm: "vfwcvtbf16.f.f.v", "%vd, %vs2, %vmask",
++      semfunc: "&Vfwcvtbf16ffv";
+     vfwcvt_rtz_xu_f_v{: vs2, vmask: vd, fflags},
+       disasm: "vfwcvt.rtz.xu.f.v", "%vd, %vs2, %vmask",
+       semfunc: "&Vfwcvtrtzxufv";
+@@ -325,6 +334,9 @@ slot riscv_cheriot_vector_fp {
+     vfncvt_rtz_x_f_w{: vs2, vmask: vd, fflags},
+       disasm: "vfncvt.rtz.x.f.w", "%vd, %vs2, %vmask",
+       semfunc: "&Vfncvtrtzxfw";
++    vfncvtbf16_f_f_w{: vs2, vmask: vd, fflags},
++      disasm: "vfncvtbf16.f.f.w", "%vd, %vs2, %vmask",
++      semfunc: "&Vfncvtbf16ffw";
+     // VFUNARY1
+     vfsqrt_v{: vs2, vmask: vd, fflags},
+       disasm: "vfsqrt.v", "%vd, %vs2, %vmask",
+diff --git a/cheriot/riscv_cheriot_vector_fp_instructions.cc b/cheriot/riscv_cheriot_vector_fp_instructions.cc
+index 87d6c48..c6ef78b 100644
+--- a/cheriot/riscv_cheriot_vector_fp_instructions.cc
++++ b/cheriot/riscv_cheriot_vector_fp_instructions.cc
+@@ -21,7 +21,9 @@
+ 
+ #include "absl/log/log.h"
+ #include "cheriot/cheriot_state.h"
++#include "cheriot/riscv_cheriot_instruction_helpers.h"
+ #include "cheriot/riscv_cheriot_vector_instruction_helpers.h"
++#include "mpact/sim/generic/fp_helpers.h"
+ #include "mpact/sim/generic/type_helpers.h"
+ #include "riscv//riscv_fp_host.h"
+ #include "riscv//riscv_fp_info.h"
+@@ -583,6 +585,47 @@ void Vfwmacc(const Instruction* inst) {
+   }
+ }
+ 
++// Widening BFloat16 multiply-accumulate into single-precision float (SEW=16).
++void Vfwmaccbf16(const Instruction* inst) {
++  auto* rv_state = static_cast<CheriotState*>(inst->state());
++  auto* rv_vector = rv_state->rv_vector();
++  auto rm = ResolveFPRoundingMode(*FPRoundingMode::kDynamic, rv_state->rv_fp());
++  if (!rm.has_value()) {
++    LOG(ERROR) << "Vfwmaccbf16: Invalid rounding mode";
++    rv_vector->set_vector_exception();
++    return;
++  }
++  int sew = rv_vector->selected_element_width();
++  if (sew != 2) {
++    LOG(ERROR) << "Vfwmaccbf16: Illegal sew (" << sew << ")";
++    rv_vector->set_vector_exception();
++    return;
++  }
++  const auto ieee_rm = static_cast<generic::IeeeRoundingMode>(*rm);
++  const bool vector_scalar = inst->Source(1)->shape()[0] == 1;
++  generic::FpResult<uint32_t> scalar_a{};
++  if (vector_scalar) {
++    const uint64_t raw_fs1 = inst->Source(1)->AsUint64(0);
++    scalar_a = generic::Bf16ToF32(UnboxBf16(raw_fs1));
++  }
++  uint32_t fflags = 0;
++  RiscVTernaryVectorOp<uint32_t, uint16_t, uint16_t>(
++      rv_vector, inst,
++      [vector_scalar, scalar_a, ieee_rm, &fflags](uint16_t vs2, uint16_t vs1,
++                                                  uint32_t vd) -> uint32_t {
++        auto a = vector_scalar ? scalar_a : generic::Bf16ToF32(vs1);
++        auto b = generic::Bf16ToF32(vs2);
++        auto acc = generic::F32MulAdd(a.value, b.value, vd, ieee_rm);
++        fflags |= a.fflags | b.fflags | acc.fflags;
++        return acc.value;
++      });
++  if (!rv_vector->vector_exception() && fflags != 0) {
++    auto* flag_db = inst->Destination(1)->AllocateDataBuffer();
++    flag_db->Set<uint32_t>(0, fflags);
++    flag_db->Submit();
++  }
++}
++
+ // Widening negated floating point multiply and accumulate vd.
+ void Vfwnmacc(const Instruction* inst) {
+   auto* rv_fp = static_cast<CheriotState*>(inst->state())->rv_fp();
+diff --git a/cheriot/riscv_cheriot_vector_fp_instructions.h b/cheriot/riscv_cheriot_vector_fp_instructions.h
+index 3ed636c..4cf444d 100644
+--- a/cheriot/riscv_cheriot_vector_fp_instructions.h
++++ b/cheriot/riscv_cheriot_vector_fp_instructions.h
+@@ -57,6 +57,7 @@ void Vfnmacc(const Instruction* inst);
+ void Vfmsac(const Instruction* inst);
+ void Vfnmsac(const Instruction* inst);
+ void Vfwmacc(const Instruction* inst);
++void Vfwmaccbf16(const Instruction* inst);
+ void Vfwnmacc(const Instruction* inst);
+ void Vfwmsac(const Instruction* inst);
+ void Vfwnmsac(const Instruction* inst);
+diff --git a/cheriot/riscv_cheriot_vector_fp_unary_instructions.cc b/cheriot/riscv_cheriot_vector_fp_unary_instructions.cc
+index c855394..9c671a6 100644
+--- a/cheriot/riscv_cheriot_vector_fp_unary_instructions.cc
++++ b/cheriot/riscv_cheriot_vector_fp_unary_instructions.cc
+@@ -23,6 +23,7 @@
+ #include "cheriot/cheriot_state.h"
+ #include "cheriot/riscv_cheriot_instruction_helpers.h"
+ #include "cheriot/riscv_cheriot_vector_instruction_helpers.h"
++#include "mpact/sim/generic/fp_helpers.h"
+ #include "mpact/sim/generic/instruction.h"
+ #include "mpact/sim/generic/type_helpers.h"
+ #include "riscv//riscv_fp_host.h"
+@@ -376,6 +377,22 @@ void Vfwcvtffv(const Instruction* inst) {
+   }
+ }
+ 
++// Widening conversion of BFloat16 (SEW=16) to single-precision float (2*SEW).
++void Vfwcvtbf16ffv(const Instruction* inst) {
++  auto* rv_vector = static_cast<CheriotState*>(inst->state())->rv_vector();
++  int sew = rv_vector->selected_element_width();
++  if (sew != 2) {
++    LOG(ERROR) << "Vfwcvtbf16.f.f.v: Illegal sew (" << sew << ")";
++    rv_vector->set_vector_exception();
++    return;
++  }
++  RiscVUnaryVectorOpWithFflags<uint32_t, uint16_t>(
++      rv_vector, inst, [](uint16_t vs2) -> std::tuple<uint32_t, uint32_t> {
++        auto res = generic::Bf16ToF32(vs2);
++        return std::make_tuple(res.value, res.fflags);
++      });
++}
++
+ // Widening conversion of unsigned integer to floating point.
+ void Vfwcvtfxuv(const Instruction* inst) {
+   auto* rv_fp = static_cast<CheriotState*>(inst->state())->rv_fp();
+@@ -586,6 +603,31 @@ void Vfncvtrodffw(const Instruction* inst) {
+   }
+ }
+ 
++// Narrowing conversion of single-precision float (2*SEW) to BFloat16 (SEW=16).
++void Vfncvtbf16ffw(const Instruction* inst) {
++  auto* rv_state = static_cast<CheriotState*>(inst->state());
++  auto* rv_vector = rv_state->rv_vector();
++  auto rm = ResolveFPRoundingMode(*FPRoundingMode::kDynamic, rv_state->rv_fp());
++  if (!rm.has_value()) {
++    LOG(ERROR) << "Vfncvtbf16.f.f.w: Invalid rounding mode";
++    rv_vector->set_vector_exception();
++    return;
++  }
++  int sew = rv_vector->selected_element_width();
++  if (sew != 2) {
++    LOG(ERROR) << "Vfncvtbf16.f.f.w: Illegal sew (" << sew << ")";
++    rv_vector->set_vector_exception();
++    return;
++  }
++  const auto ieee_rm = static_cast<generic::IeeeRoundingMode>(*rm);
++  RiscVUnaryVectorOpWithFflags<uint16_t, uint32_t>(
++      rv_vector, inst,
++      [ieee_rm](uint32_t vs2) -> std::tuple<uint16_t, uint32_t> {
++        auto res = generic::F32ToBf16(vs2, ieee_rm);
++        return std::make_tuple(res.value, res.fflags);
++      });
++}
++
+ // Narrowing conversion of unsigned integer to floating point.
+ void Vfncvtfxuw(const Instruction* inst) {
+   auto* rv_fp = static_cast<CheriotState*>(inst->state())->rv_fp();
+diff --git a/cheriot/riscv_cheriot_vector_fp_unary_instructions.h b/cheriot/riscv_cheriot_vector_fp_unary_instructions.h
+index 31d2c9f..2b69c28 100644
+--- a/cheriot/riscv_cheriot_vector_fp_unary_instructions.h
++++ b/cheriot/riscv_cheriot_vector_fp_unary_instructions.h
+@@ -67,6 +67,8 @@ void Vfwcvtxufv(const Instruction* inst);
+ void Vfwcvtxfv(const Instruction* inst);
+ // FP to next wider FP.
+ void Vfwcvtffv(const Instruction* inst);
++// BFloat16 (SEW=16) to single-precision float (2*SEW=32).
++void Vfwcvtbf16ffv(const Instruction* inst);
+ // Unsigned integer to wider FP.
+ void Vfwcvtfxuv(const Instruction* inst);
+ // Signed integer to wider FP.
+@@ -90,6 +92,8 @@ void Vfncvtxfw(const Instruction* inst);
+ void Vfncvtffw(const Instruction* inst);
+ // FP to next narrower FP with round to odd.
+ void Vfncvtrodffw(const Instruction* inst);
++// Single-precision float (2*SEW=32) to BFloat16 (SEW=16).
++void Vfncvtbf16ffw(const Instruction* inst);
+ // Unsigned integer to narrower FP.
+ void Vfncvtfxuw(const Instruction* inst);
+ // Signed integer to narrower FP.
+diff --git a/cheriot/test/BUILD b/cheriot/test/BUILD
+index 821ae3b..339ce95 100644
+--- a/cheriot/test/BUILD
++++ b/cheriot/test/BUILD
+@@ -125,8 +125,11 @@ cc_test(
+         "//cheriot:instruction_helpers",
+         "//cheriot:riscv_cheriot_f",
+         "@com_google_googletest//:gtest_main",
++        "@mpact-riscv//riscv:riscv_fp_state",
+         "@mpact-riscv//riscv:riscv_state",
++        "@mpact-sim//mpact/sim/generic:core",
+         "@mpact-sim//mpact/sim/generic:instruction",
++        "@mpact-sim//mpact/sim/generic:type_helpers",
+         "@mpact-sim//mpact/sim/util/memory",
+     ],
+ )
+@@ -255,9 +258,11 @@ cc_test(
+     srcs = ["cheriot_rvv_fp_decoder_test.cc"],
+     deps = [
+         "//cheriot:cheriot_state",
++        "//cheriot:cheriot_vector_state",
+         "//cheriot:riscv_cheriot_rvv_fp_decoder",
+         "@abseil-cpp//absl/log:log_sink_registry",
+         "@com_google_googletest//:gtest_main",
++        "@mpact-riscv//riscv:riscv_fp_state",
+         "@mpact-riscv//riscv:riscv_state",
+         "@mpact-sim//mpact/sim/generic:core",
+         "@mpact-sim//mpact/sim/generic:instruction",
+@@ -451,8 +456,6 @@ cc_test(
+     deps = [
+         ":riscv_cheriot_vector_fp_test_utilities",
+         ":riscv_cheriot_vector_instructions_test_base",
+-        "//cheriot:cheriot_state",
+-        "//cheriot:cheriot_vector_state",
+         "//cheriot:riscv_cheriot_vector_fp",
+         "@abseil-cpp//absl/random",
+         "@abseil-cpp//absl/strings",
+@@ -460,7 +463,6 @@ cc_test(
+         "@com_google_googletest//:gtest_main",
+         "@mpact-riscv//riscv:riscv_fp_state",
+         "@mpact-riscv//riscv:riscv_state",
+-        "@mpact-sim//mpact/sim/generic:core",
+         "@mpact-sim//mpact/sim/generic:instruction",
+         "@mpact-sim//mpact/sim/generic:type_helpers",
+     ],
+@@ -482,10 +484,7 @@ cc_test(
+     deps = [
+         ":riscv_cheriot_vector_fp_test_utilities",
+         ":riscv_cheriot_vector_instructions_test_base",
+-        "//cheriot:cheriot_state",
+-        "//cheriot:cheriot_vector_state",
+         "//cheriot:riscv_cheriot_vector_fp",
+-        "@abseil-cpp//absl/log",
+         "@abseil-cpp//absl/random",
+         "@abseil-cpp//absl/strings",
+         "@abseil-cpp//absl/types:span",
+diff --git a/cheriot/test/cheriot_rvv_fp_decoder_test.cc b/cheriot/test/cheriot_rvv_fp_decoder_test.cc
+index 31d6ffd..05ab795 100644
+--- a/cheriot/test/cheriot_rvv_fp_decoder_test.cc
++++ b/cheriot/test/cheriot_rvv_fp_decoder_test.cc
+@@ -5,19 +5,23 @@
+ 
+ #include "absl/log/log_sink_registry.h"
+ #include "cheriot/cheriot_state.h"
++#include "cheriot/cheriot_vector_state.h"
+ #include "googlemock/include/gmock/gmock.h"
+ #include "mpact/sim/generic/data_buffer.h"
+ #include "mpact/sim/generic/instruction.h"
+ #include "mpact/sim/util/memory/tagged_flat_demand_memory.h"
+ #include "mpact/sim/util/other/log_sink.h"
++#include "riscv/riscv_fp_state.h"
+ #include "riscv/riscv_xstatus.h"
+ 
+ namespace {
+ 
+ using ::mpact::sim::cheriot::CheriotRVVFPDecoder;
+ using ::mpact::sim::cheriot::CheriotState;
++using ::mpact::sim::cheriot::CheriotVectorState;
+ using ::mpact::sim::cheriot::ExceptionCode;
+ using ::mpact::sim::generic::Instruction;
++using ::mpact::sim::riscv::RiscVFPState;
+ using ::mpact::sim::util::LogSink;
+ using ::mpact::sim::util::TaggedFlatDemandMemory;
+ 
+@@ -79,4 +83,91 @@ TEST(RiscvCheriotRvvFpDecoderTest, FlwAndFswWithNullCapabilityTrapCleanly) {
+             static_cast<uint64_t>(ExceptionCode::kCapExTagViolation));
+ }
+ 
++TEST(RiscvCheriotRvvFpDecoderTest, DecodesAllBf16AndHalfFpInstructions) {
++  using OpcodeEnum = CheriotRVVFPDecoder::OpcodeEnum;
++  constexpr uint64_t kCodeAddr = 0x2000;
++  struct Case {
++    uint32_t word;
++    OpcodeEnum expected;
++  };
++  constexpr Case kCases[] = {
++      {0x02851087U, OpcodeEnum::kFlh},            // flh f1, 40(ca0)
++      {0x02151427U, OpcodeEnum::kFsh},            // fsh f1, 40(ca0)
++      {0x406080d3U, OpcodeEnum::kFcvtSBf16},      // fcvt.s.bf16 f1, f1, rne
++      {0x4480f0d3U, OpcodeEnum::kFcvtBf16S},      // fcvt.bf16.s f1, f1, dyn
++      {0xe4008553U, OpcodeEnum::kFmvXh},          // fmv.x.h a0, f1
++      {0xf40500d3U, OpcodeEnum::kFmvHx},          // fmv.h.x f1, a0
++      {0x4ac69457U, OpcodeEnum::kVfwcvtbf16FFV},  // vfwcvtbf16.f.f.v v8, v12
++      {0x4a8e9657U, OpcodeEnum::kVfncvtbf16FFW},  // vfncvtbf16.f.f.w v12, v8
++      {0xee861457U, OpcodeEnum::kVfwmaccbf16Vv},  // vfwmaccbf16.vv v8, v12, v8
++      {0xeec7d457U, OpcodeEnum::kVfwmaccbf16Vf},  // vfwmaccbf16.vf v8, fa5, v12
++  };
++  // Also test flh/fsh with cnull (rs1 == 0).
++  constexpr uint32_t kFlhCnull = 0x00001087U;
++  constexpr uint32_t kFshCnull = 0x00101027U;
++
++  auto memory = std::make_unique<TaggedFlatDemandMemory>(8);
++  CheriotState state("test", memory.get(), nullptr);
++  CheriotVectorState vector_state(&state, 32);
++  RiscVFPState fp_state(state.csr_set(), &state);
++  state.set_rv_fp(&fp_state);
++  state.mstatus()->set_fs(3);
++  state.mstatus()->Submit();
++
++  uint64_t trap_val = 0;
++  int trap_count = 0;
++  state.set_on_trap(
++      [&](bool, uint64_t tv, uint64_t, uint64_t, const Instruction*) {
++        ++trap_count;
++        trap_val = tv;
++        return true;
++      });
++
++  constexpr size_t kNumCases = sizeof(kCases) / sizeof(kCases[0]);
++  auto* db = state.db_factory()->Allocate<uint32_t>(kNumCases + 2);
++  for (size_t i = 0; i < kNumCases; ++i) {
++    db->Set<uint32_t>(i, kCases[i].word);
++  }
++  db->Set<uint32_t>(kNumCases, kFlhCnull);
++  db->Set<uint32_t>(kNumCases + 1, kFshCnull);
++  memory->Store(kCodeAddr, db);
++  db->DecRef();
++
++  LogSink log_sink;
++  absl::AddLogSink(&log_sink);
++  {
++    CheriotRVVFPDecoder decoder(&state, memory.get());
++    for (size_t i = 0; i < kNumCases; ++i) {
++      Instruction* inst = decoder.DecodeInstruction(kCodeAddr + 4 * i);
++      ASSERT_NE(inst, nullptr);
++      EXPECT_EQ(inst->opcode(), static_cast<int>(kCases[i].expected))
++          << "case " << i;
++      inst->DecRef();
++    }
++    EXPECT_EQ(log_sink.num_error(), 0);
++
++    Instruction* flh = decoder.DecodeInstruction(kCodeAddr + 4 * kNumCases);
++    ASSERT_NE(flh, nullptr);
++    EXPECT_EQ(flh->opcode(), static_cast<int>(OpcodeEnum::kFlh));
++    flh->Execute(nullptr);
++    flh->DecRef();
++    EXPECT_EQ(trap_count, 1);
++    EXPECT_EQ(trap_val & 0x1fU,
++              static_cast<uint64_t>(ExceptionCode::kCapExTagViolation));
++
++    Instruction* fsh =
++        decoder.DecodeInstruction(kCodeAddr + 4 * (kNumCases + 1));
++    ASSERT_NE(fsh, nullptr);
++    EXPECT_EQ(fsh->opcode(), static_cast<int>(OpcodeEnum::kFsh));
++    fsh->Execute(nullptr);
++    fsh->DecRef();
++    EXPECT_EQ(trap_count, 2);
++    EXPECT_EQ(trap_val & 0x1fU,
++              static_cast<uint64_t>(ExceptionCode::kCapExTagViolation));
++  }
++  absl::RemoveLogSink(&log_sink);
++  state.set_rv_fp(nullptr);
++  state.set_rv_vector(nullptr);
++}
++
+ }  // namespace
+diff --git a/cheriot/test/riscv_cheriot_f_instructions_test.cc b/cheriot/test/riscv_cheriot_f_instructions_test.cc
+index 2638d3d..e3c593b 100644
+--- a/cheriot/test/riscv_cheriot_f_instructions_test.cc
++++ b/cheriot/test/riscv_cheriot_f_instructions_test.cc
+@@ -21,16 +21,33 @@
+ #include "cheriot/cheriot_state.h"
+ #include "cheriot/riscv_cheriot_instruction_helpers.h"
+ #include "googletest/include/gtest/gtest.h"
++#include "mpact/sim/generic/immediate_operand.h"
+ #include "mpact/sim/generic/instruction.h"
++#include "mpact/sim/generic/type_helpers.h"
+ #include "mpact/sim/util/memory/tagged_flat_demand_memory.h"
++#include "riscv/riscv_fp_info.h"
++#include "riscv/riscv_fp_state.h"
+ #include "riscv/riscv_register.h"
+ 
+ namespace {
+ 
+ using ::mpact::sim::cheriot::CheriotRegister;
+ using ::mpact::sim::cheriot::CheriotState;
++using ::mpact::sim::cheriot::ExceptionCode;
++using ::mpact::sim::cheriot::RiscVFCvtBf16S;
++using ::mpact::sim::cheriot::RiscVFCvtSBf16;
++using ::mpact::sim::cheriot::RiscVFLh;
++using ::mpact::sim::cheriot::RiscVFMvhx;
+ using ::mpact::sim::cheriot::RiscVFMvwx;
++using ::mpact::sim::cheriot::RiscVIFlhChild;
++using ::mpact::sim::cheriot::RV32::RiscVFMvxh;
++using ::mpact::sim::cheriot::RV32::RiscVFSh;
++using ::mpact::sim::generic::ImmediateOperand;
+ using ::mpact::sim::generic::Instruction;
++using ::mpact::sim::generic::operator*;
++using ::mpact::sim::riscv::FPExceptions;
++using ::mpact::sim::riscv::FPRoundingMode;
++using ::mpact::sim::riscv::RiscVFPState;
+ using ::mpact::sim::riscv::RVFpRegister;
+ using ::mpact::sim::util::TaggedFlatDemandMemory;
+ 
+@@ -83,4 +100,267 @@ TEST(RiscVCheriotFInstructionsTest, WriteNaNBoxedFp16SetsAllUpper48Bits) {
+   inst->DecRef();
+ }
+ 
++TEST(RiscVCheriotFInstructionsTest, RiscVFMvhxAndRiscVFMvxh) {
++  auto memory = std::make_unique<TaggedFlatDemandMemory>(8);
++  auto state = std::make_unique<CheriotState>("test", memory.get(), nullptr);
++  auto* x_src = state->GetRegister<CheriotRegister>("c1").first;
++  auto* x_dst = state->GetRegister<CheriotRegister>("c2").first;
++  auto* f_reg = state->GetRegister<RVFpRegister>("f1").first;
++
++  // fmv.h.x ignores non-0xffff upper bits of rs1 and NaN-boxes bits [63:16].
++  auto* mvhx = new Instruction(kInstAddress, state.get());
++  mvhx->set_size(4);
++  mvhx->AppendSource(x_src->CreateSourceOperand());
++  mvhx->AppendDestination(f_reg->CreateDestinationOperand(0));
++  mvhx->set_semantic_function(&RiscVFMvhx);
++
++  x_src->set_address(0x1234'3f80U);
++  mvhx->Execute(nullptr);
++  EXPECT_EQ(f_reg->data_buffer()->Get<uint64_t>(0), 0xffff'ffff'ffff'3f80ULL);
++
++  // fmv.x.h sign-extends bit 15 without checking NaN-boxing.
++  auto* mvxh = new Instruction(kInstAddress, state.get());
++  mvxh->set_size(4);
++  mvxh->AppendSource(f_reg->CreateSourceOperand());
++  mvxh->AppendDestination(x_dst->CreateDestinationOperand(0));
++  mvxh->set_semantic_function(&RiscVFMvxh);
++
++  f_reg->data_buffer()->Set<uint64_t>(0, 0x0000'0000'0000'bf80ULL);
++  mvxh->Execute(nullptr);
++  EXPECT_EQ(x_dst->data_buffer()->Get<uint32_t>(0), 0xffff'bf80U);
++  EXPECT_FALSE(x_dst->tag());
++
++  f_reg->data_buffer()->Set<uint64_t>(0, 0x0000'0000'0000'3f80ULL);
++  mvxh->Execute(nullptr);
++  EXPECT_EQ(x_dst->data_buffer()->Get<uint32_t>(0), 0x0000'3f80U);
++
++  mvhx->DecRef();
++  mvxh->DecRef();
++}
++
++TEST(RiscVCheriotFInstructionsTest, RiscVFLhAndRiscVFShBoundsPermsAndFs) {
++  constexpr uint32_t kBufAddr = 0x2000;
++  auto memory = std::make_unique<TaggedFlatDemandMemory>(8);
++  auto state = std::make_unique<CheriotState>("test", memory.get(), nullptr);
++  auto* base_cap = state->GetRegister<CheriotRegister>("c1").first;
++  auto* f_src = state->GetRegister<RVFpRegister>("f1").first;
++  auto* f_dst = state->GetRegister<RVFpRegister>("f2").first;
++
++  uint64_t trap_ec = 0;
++  uint64_t trap_val = 0;
++  int trap_count = 0;
++  state->set_on_trap(
++      [&](bool, uint64_t tv, uint64_t ec, uint64_t, const Instruction*) {
++        ++trap_count;
++        trap_val = tv;
++        trap_ec = ec;
++        return true;
++      });
++
++  // Build fsh and flh+child instructions.
++  auto* fsh = new Instruction(kInstAddress, state.get());
++  fsh->set_size(4);
++  fsh->AppendSource(base_cap->CreateSourceOperand());
++  fsh->AppendSource(new ImmediateOperand<int32_t>(0));
++  fsh->AppendSource(f_src->CreateSourceOperand());
++  fsh->set_semantic_function(&RiscVFSh);
++
++  auto* flh = new Instruction(kInstAddress, state.get());
++  flh->set_size(4);
++  flh->AppendSource(base_cap->CreateSourceOperand());
++  flh->AppendSource(new ImmediateOperand<int32_t>(0));
++  flh->set_semantic_function(&RiscVFLh);
++  auto* flh_child = new Instruction(kInstAddress, state.get());
++  flh_child->set_size(4);
++  flh_child->AppendDestination(f_dst->CreateDestinationOperand(0));
++  flh_child->set_semantic_function(&RiscVIFlhChild);
++  flh->AppendChild(flh_child);
++  flh_child->DecRef();
++
++  // Pre-seed kBufAddr with a sentinel so we verify fsh does not write while
++  // mstatus.FS == 0.
++  auto* seed_db = state->db_factory()->Allocate<uint16_t>(1);
++  seed_db->Set<uint16_t>(0, 0xbeefU);
++  memory->Store(kBufAddr, seed_db);
++  seed_db->DecRef();
++
++  // Exact 2-byte capability at kBufAddr.
++  base_cap->ResetMemoryRoot();
++  base_cap->set_address(kBufAddr);
++  ASSERT_TRUE(base_cap->SetBounds(kBufAddr, 2));
++
++  // With mstatus.FS == 0, both fsh and flh are suppressed without trapping.
++  f_src->data_buffer()->Set<uint64_t>(0, 0x0000'0000'0000'3fc0ULL);
++  f_dst->data_buffer()->Set<uint64_t>(0, 0x1111'2222'3333'4444ULL);
++  fsh->Execute(nullptr);
++  flh->Execute(nullptr);
++  EXPECT_EQ(trap_count, 0);
++  EXPECT_EQ(f_dst->data_buffer()->Get<uint64_t>(0), 0x1111'2222'3333'4444ULL);
++
++  // Enable mstatus.FS; verify flh still sees the untouched 0xbeef sentinel
++  // before the enabled fsh writes 0x3fc0.
++  state->mstatus()->set_fs(3);
++  state->mstatus()->Submit();
++  flh->Execute(nullptr);
++  EXPECT_EQ(trap_count, 0);
++  EXPECT_EQ(f_dst->data_buffer()->Get<uint64_t>(0), 0xffff'ffff'ffff'beefULL);
++
++  fsh->Execute(nullptr);
++  flh->Execute(nullptr);
++  EXPECT_EQ(trap_count, 0);
++  EXPECT_EQ(f_dst->data_buffer()->Get<uint64_t>(0), 0xffff'ffff'ffff'3fc0ULL);
++
++  // 2-byte OOB check (1-byte capability must trap on both flh and fsh).
++  base_cap->ResetMemoryRoot();
++  base_cap->set_address(kBufAddr);
++  ASSERT_TRUE(base_cap->SetBounds(kBufAddr, 1));
++  flh->Execute(nullptr);
++  EXPECT_EQ(trap_count, 1);
++  EXPECT_EQ(trap_ec, CheriotState::kCheriExceptionCode);
++  EXPECT_EQ(trap_val & 0x1fU, *ExceptionCode::kCapExBoundsViolation);
++
++  fsh->Execute(nullptr);
++  EXPECT_EQ(trap_count, 2);
++  EXPECT_EQ(trap_val & 0x1fU, *ExceptionCode::kCapExBoundsViolation);
++
++  // Read-only capability traps fsh with PermitStore violation.
++  base_cap->ResetMemoryRoot();
++  base_cap->set_address(kBufAddr);
++  ASSERT_TRUE(base_cap->SetBounds(kBufAddr, 2));
++  base_cap->ClearPermissions(CheriotRegister::kPermitStore);
++  fsh->Execute(nullptr);
++  EXPECT_EQ(trap_count, 3);
++  EXPECT_EQ(trap_val & 0x1fU, *ExceptionCode::kCapExPermitStoreViolation);
++
++  // Write-only capability traps flh with PermitLoad violation.
++  base_cap->ResetMemoryRoot();
++  base_cap->set_address(kBufAddr);
++  ASSERT_TRUE(base_cap->SetBounds(kBufAddr, 2));
++  base_cap->ClearPermissions(CheriotRegister::kPermitLoad);
++  flh->Execute(nullptr);
++  EXPECT_EQ(trap_count, 4);
++  EXPECT_EQ(trap_val & 0x1fU, *ExceptionCode::kCapExPermitLoadViolation);
++
++  // Untagged capability traps with Tag violation.
++  base_cap->ResetMemoryRoot();
++  base_cap->set_address(kBufAddr);
++  base_cap->Invalidate();
++  flh->Execute(nullptr);
++  EXPECT_EQ(trap_count, 5);
++  EXPECT_EQ(trap_val & 0x1fU, *ExceptionCode::kCapExTagViolation);
++
++  fsh->DecRef();
++  flh->DecRef();
++}
++
++TEST(RiscVCheriotFInstructionsTest, RiscVFCvtSBf16AndBf16S) {
++  auto memory = std::make_unique<TaggedFlatDemandMemory>(8);
++  auto state = std::make_unique<CheriotState>("test", memory.get(), nullptr);
++  RiscVFPState fp_state(state->csr_set(), state.get());
++  state->set_rv_fp(&fp_state);
++
++  auto* f_src = state->GetRegister<RVFpRegister>("f1").first;
++  auto* f_dst = state->GetRegister<RVFpRegister>("f2").first;
++
++  auto run_cvt = [&](void (*fn)(const Instruction*), uint64_t src_val,
++                     uint32_t rm, uint32_t* out_fflags) -> uint64_t {
++    fp_state.fflags()->Write(0U);
++    f_src->data_buffer()->Set<uint64_t>(0, src_val);
++    f_dst->data_buffer()->Set<uint64_t>(0, 0xaaaa'aaaa'aaaa'aaaaULL);
++    auto* inst = new Instruction(kInstAddress, state.get());
++    inst->set_size(4);
++    inst->AppendSource(f_src->CreateSourceOperand());
++    inst->AppendSource(new ImmediateOperand<uint32_t>(rm));
++    inst->AppendDestination(f_dst->CreateDestinationOperand(0));
++    inst->AppendDestination(
++        fp_state.fflags()->CreateSetDestinationOperand(0, "fflags"));
++    inst->set_semantic_function(fn);
++    inst->Execute(nullptr);
++    inst->DecRef();
++    *out_fflags = fp_state.fflags()->AsUint32();
++    return f_dst->data_buffer()->Get<uint64_t>(0);
++  };
++
++  uint32_t flags = 0;
++  // fcvt.s.bf16: normal, subnormal, -0.0, sNaN, unboxed input, reserved rm.
++  EXPECT_EQ(run_cvt(&RiscVFCvtSBf16, 0xffff'ffff'ffff'3fc0ULL, 0, &flags),
++            0xffff'ffff'3fc0'0000ULL);
++  EXPECT_EQ(flags, 0U);
++  EXPECT_EQ(run_cvt(&RiscVFCvtSBf16, 0xffff'ffff'ffff'0001ULL, 0, &flags),
++            0xffff'ffff'0001'0000ULL);
++  EXPECT_EQ(flags, 0U);
++  EXPECT_EQ(run_cvt(&RiscVFCvtSBf16, 0xffff'ffff'ffff'8000ULL, 0, &flags),
++            0xffff'ffff'8000'0000ULL);
++  EXPECT_EQ(flags, 0U);
++  EXPECT_EQ(run_cvt(&RiscVFCvtSBf16, 0xffff'ffff'ffff'7f81ULL, 0, &flags),
++            0xffff'ffff'7fc0'0000ULL);
++  EXPECT_EQ(flags, *FPExceptions::kInvalidOp);
++  // Improperly NaN-boxed BF16 -> canonical qNaN with no NV flag.
++  EXPECT_EQ(run_cvt(&RiscVFCvtSBf16, 0x0000'ffff'ffff'3f80ULL, 0, &flags),
++            0xffff'ffff'7fc0'0000ULL);
++  EXPECT_EQ(flags, 0U);
++  // Reserved rm == 5 and 6 leave destination untouched.
++  EXPECT_EQ(run_cvt(&RiscVFCvtSBf16, 0xffff'ffff'ffff'3f80ULL, 5, &flags),
++            0xaaaa'aaaa'aaaa'aaaaULL);
++  EXPECT_EQ(run_cvt(&RiscVFCvtSBf16, 0xffff'ffff'ffff'3f80ULL, 6, &flags),
++            0xaaaa'aaaa'aaaa'aaaaULL);
++
++  // fcvt.bf16.s: all 5 rounding modes on exact halfway tie 0x3f80'8000.
++  constexpr uint64_t kHalfEvenTie = 0xffff'ffff'3f80'8000ULL;
++  EXPECT_EQ(run_cvt(&RiscVFCvtBf16S, kHalfEvenTie,
++                    *FPRoundingMode::kRoundToNearest, &flags),
++            0xffff'ffff'ffff'3f80ULL);
++  EXPECT_EQ(flags, *FPExceptions::kInexact);
++  EXPECT_EQ(run_cvt(&RiscVFCvtBf16S, kHalfEvenTie,
++                    *FPRoundingMode::kRoundTowardsZero, &flags),
++            0xffff'ffff'ffff'3f80ULL);
++  EXPECT_EQ(flags, *FPExceptions::kInexact);
++  EXPECT_EQ(run_cvt(&RiscVFCvtBf16S, kHalfEvenTie, *FPRoundingMode::kRoundDown,
++                    &flags),
++            0xffff'ffff'ffff'3f80ULL);
++  EXPECT_EQ(flags, *FPExceptions::kInexact);
++  EXPECT_EQ(
++      run_cvt(&RiscVFCvtBf16S, kHalfEvenTie, *FPRoundingMode::kRoundUp, &flags),
++      0xffff'ffff'ffff'3f81ULL);
++  EXPECT_EQ(flags, *FPExceptions::kInexact);
++  EXPECT_EQ(run_cvt(&RiscVFCvtBf16S, kHalfEvenTie,
++                    *FPRoundingMode::kRoundToNearestTiesToMax, &flags),
++            0xffff'ffff'ffff'3f81ULL);
++  EXPECT_EQ(flags, *FPExceptions::kInexact);
++
++  // Dynamic rounding mode via frm = RMM.
++  fp_state.SetRoundingMode(FPRoundingMode::kRoundToNearestTiesToMax);
++  EXPECT_EQ(
++      run_cvt(&RiscVFCvtBf16S, kHalfEvenTie, *FPRoundingMode::kDynamic, &flags),
++      0xffff'ffff'ffff'3f81ULL);
++  EXPECT_EQ(flags, *FPExceptions::kInexact);
++  fp_state.SetRoundingMode(FPRoundingMode::kRoundToNearest);
++
++  // Overflow, underflow, sNaN, unboxed f32, and reserved rm.
++  EXPECT_EQ(run_cvt(&RiscVFCvtBf16S, 0xffff'ffff'7f7f'c000ULL, 0, &flags),
++            0xffff'ffff'ffff'7f80ULL);
++  EXPECT_EQ(flags, *FPExceptions::kOverflow | *FPExceptions::kInexact);
++  EXPECT_EQ(run_cvt(&RiscVFCvtBf16S, 0xffff'ffff'0000'4000ULL, 0, &flags),
++            0xffff'ffff'ffff'0000ULL);
++  EXPECT_EQ(flags, *FPExceptions::kUnderflow | *FPExceptions::kInexact);
++  EXPECT_EQ(run_cvt(&RiscVFCvtBf16S, 0xffff'ffff'7f80'0001ULL, 0, &flags),
++            0xffff'ffff'ffff'7fc0ULL);
++  EXPECT_EQ(flags, *FPExceptions::kInvalidOp);
++  EXPECT_EQ(run_cvt(&RiscVFCvtBf16S, 0x0000'0000'3f80'0000ULL, 0, &flags),
++            0xffff'ffff'ffff'7fc0ULL);
++  EXPECT_EQ(flags, 0U);
++  EXPECT_EQ(run_cvt(&RiscVFCvtBf16S, 0xffff'ffff'3f80'0000ULL, 5, &flags),
++            0xaaaa'aaaa'aaaa'aaaaULL);
++  EXPECT_EQ(run_cvt(&RiscVFCvtBf16S, 0xffff'ffff'3f80'0000ULL, 6, &flags),
++            0xaaaa'aaaa'aaaa'aaaaULL);
++  // Invalid dynamic frm leaves destination untouched.
++  fp_state.frm()->Write(5U);
++  EXPECT_EQ(run_cvt(&RiscVFCvtBf16S, 0xffff'ffff'3f80'0000ULL,
++                    *FPRoundingMode::kDynamic, &flags),
++            0xaaaa'aaaa'aaaa'aaaaULL);
++  fp_state.SetRoundingMode(FPRoundingMode::kRoundToNearest);
++
++  state->set_rv_fp(nullptr);
++}
++
+ }  // namespace
+diff --git a/cheriot/test/riscv_cheriot_vector_fp_instructions_test.cc b/cheriot/test/riscv_cheriot_vector_fp_instructions_test.cc
+index 9e0f84f..da5e1f7 100644
+--- a/cheriot/test/riscv_cheriot_vector_fp_instructions_test.cc
++++ b/cheriot/test/riscv_cheriot_vector_fp_instructions_test.cc
+@@ -64,6 +64,7 @@ using ::mpact::sim::cheriot::Vfsub;
+ using ::mpact::sim::cheriot::Vfwadd;
+ using ::mpact::sim::cheriot::Vfwaddw;
+ using ::mpact::sim::cheriot::Vfwmacc;
++using ::mpact::sim::cheriot::Vfwmaccbf16;
+ using ::mpact::sim::cheriot::Vfwmsac;
+ using ::mpact::sim::cheriot::Vfwmul;
+ using ::mpact::sim::cheriot::Vfwnmacc;
+@@ -1376,4 +1377,178 @@ TEST_F(RiscVCheriotFPInstructionsTest, Vfmerge) {
+       });
+ }
+ 
++// Test Zvfbfwma widening BF16 FMA (.vv and .vf) across LMUL m1/m2/m4, single-
++// rounding FMA precision, RMM rounding, scalar NaN-box handling, masked-off
++// sNaN scalar behavior, 0*Inf / sNaN flags, and illegal SEW/EMUL rejection.
++TEST_F(RiscVCheriotFPInstructionsTest, Vfwmaccbf16VVAndVF) {
++  auto attach_vv = [&]() {
++    ResetInstruction();
++    AppendVectorRegisterOperands({kVs2, kVs1, kVd, kVmask}, {kVd});
++    instruction_->AppendDestination(
++        rv_fp_->fflags()->CreateSetDestinationOperand(0, "fflags"));
++    SetSemanticFunction(&Vfwmaccbf16);
++  };
++  auto attach_vf = [&]() {
++    ResetInstruction();
++    AppendVectorRegisterOperands({kVs2}, {});
++    instruction_->AppendSource(freg_[1]->CreateSourceOperand());
++    AppendVectorRegisterOperands({kVd, kVmask}, {kVd});
++    instruction_->AppendDestination(
++        rv_fp_->fflags()->CreateSetDestinationOperand(0, "fflags"));
++    SetSemanticFunction(&Vfwmaccbf16);
++  };
++
++  auto mask_span = vreg_[kVmask]->data_buffer()->Get<uint8_t>();
++
++  // 1. Positive .vv and .vf across LMUL = m1, m2, m4 (critical e16, m4 -> m8).
++  for (int lmul_bits : {0b000, 0b001, 0b010}) {
++    const int lmul = 1 << lmul_bits;
++    const int vl = (kVectorLengthInBytes / sizeof(uint16_t)) * lmul;
++    ConfigureVectorUnit((0b001 << 3) | lmul_bits, vl);
++    std::fill(mask_span.begin(), mask_span.end(), 0xffU);
++
++    // Fill vs2 = 2.0 (0x4000), vs1 = 1.5 (0x3fc0), vd = 0.5 (0x3f000000).
++    for (int r = 0; r < lmul; ++r) {
++      auto s2 = vreg_[kVs2 + r]->data_buffer()->Get<uint16_t>();
++      auto s1 = vreg_[kVs1 + r]->data_buffer()->Get<uint16_t>();
++      std::fill(s2.begin(), s2.end(), 0x4000U);
++      std::fill(s1.begin(), s1.end(), 0x3fc0U);
++    }
++    for (int r = 0; r < 2 * lmul; ++r) {
++      auto d = vreg_[kVd + r]->data_buffer()->Get<uint32_t>();
++      std::fill(d.begin(), d.end(), 0x3f00'0000U);
++    }
++
++    // .vv: 1.5 * 2.0 + 0.5 = 3.5 (0x4060'0000).
++    attach_vv();
++    rv_fp_->fflags()->Write(0U);
++    instruction_->Execute(nullptr);
++    EXPECT_FALSE(rv_vector_->vector_exception());
++    EXPECT_EQ(rv_fp_->fflags()->AsUint32(), 0U);
++    const int f32_per_reg = kVectorLengthInBytes / sizeof(uint32_t);
++    for (int idx = 0; idx < vl; ++idx) {
++      uint32_t actual =
++          vreg_[kVd + idx / f32_per_reg]->data_buffer()->Get<uint32_t>(
++              idx % f32_per_reg);
++      EXPECT_EQ(actual, 0x4060'0000U) << "vv lmul=" << lmul << " idx=" << idx;
++    }
++
++    // .vf with NaN-boxed fs1 = -0.5 (0xbf00): (-0.5) * 2.0 + 3.5 = 2.5
++    // (0x40200000).
++    freg_[1]->data_buffer()->Set<uint64_t>(0, 0xffff'ffff'ffff'bf00ULL);
++    attach_vf();
++    rv_fp_->fflags()->Write(0U);
++    instruction_->Execute(nullptr);
++    EXPECT_FALSE(rv_vector_->vector_exception());
++    EXPECT_EQ(rv_fp_->fflags()->AsUint32(), 0U);
++    for (int idx = 0; idx < vl; ++idx) {
++      uint32_t actual =
++          vreg_[kVd + idx / f32_per_reg]->data_buffer()->Get<uint32_t>(
++              idx % f32_per_reg);
++      EXPECT_EQ(actual, 0x4020'0000U) << "vf lmul=" << lmul << " idx=" << idx;
++    }
++  }
++
++  // 2. Single-rounding FMA precision, RMM rounding, 0*Inf & sNaN fflags.
++  ConfigureVectorUnit((0b001 << 3) | 0b000, 4);  // SEW=16, m1, vl=4.
++  std::fill(mask_span.begin(), mask_span.end(), 0xffU);
++  auto vs2 = vreg_[kVs2]->data_buffer()->Get<uint16_t>();
++  auto vs1 = vreg_[kVs1]->data_buffer()->Get<uint16_t>();
++  {
++    auto vd_in = vreg_[kVd]->data_buffer()->Get<uint32_t>();
++    // Lane 0: (1 + 2^-7) * (1 - 2^-7) + (-1.0) = -2^-14 (0xb880'0000), exact.
++    vs1[0] = 0x3f81U;
++    vs2[0] = 0x3f7eU;
++    vd_in[0] = 0xbf80'0000U;
++    // Lane 1: 1.0 * 1.0 + 2^-24 (exact halfway tie between 1.0 and 1.0 +
++    // 2^-23).
++    vs1[1] = 0x3f80U;
++    vs2[1] = 0x3f80U;
++    vd_in[1] = 0x3380'0000U;
++    // Lane 2: 0.0 * +Inf + 0.0 -> canonical qNaN + NV.
++    vs1[2] = 0x0000U;
++    vs2[2] = 0x7f80U;
++    vd_in[2] = 0x0000'0000U;
++    // Lane 3: sNaN * 1.0 + 0.0 -> canonical qNaN + NV.
++    vs1[3] = 0x7f81U;
++    vs2[3] = 0x3f80U;
++    vd_in[3] = 0x0000'0000U;
++  }
++
++  rv_fp_->SetRoundingMode(FPRoundingMode::kRoundToNearestTiesToMax);
++  rv_fp_->fflags()->Write(0U);
++  attach_vv();
++  instruction_->Execute(nullptr);
++  EXPECT_FALSE(rv_vector_->vector_exception());
++  {
++    // Re-fetch vd span after Execute(), which swaps in a new DataBuffer.
++    auto vd_out = vreg_[kVd]->data_buffer()->Get<uint32_t>();
++    EXPECT_EQ(vd_out[0], 0xb880'0000U);
++    EXPECT_EQ(vd_out[1], 0x3f80'0001U);  // RMM rounds tie away from zero.
++    EXPECT_EQ(vd_out[2], 0x7fc0'0000U);
++    EXPECT_EQ(vd_out[3], 0x7fc0'0000U);
++  }
++  EXPECT_EQ(rv_fp_->fflags()->AsUint32(),
++            *FPExceptions::kInvalidOp | *FPExceptions::kInexact);
++  rv_fp_->SetRoundingMode(FPRoundingMode::kRoundToNearest);
++
++  // 3. Unboxed scalar fs1 -> canonical qNaN (no NV), and masked-off / vl==0
++  //    sNaN scalar fs1 leaves NV clear.
++  vs2[0] = 0x3f80U;
++  vs2[1] = 0x3f80U;
++  {
++    auto vd_in = vreg_[kVd]->data_buffer()->Get<uint32_t>();
++    vd_in[0] = 0x0000'0000U;
++    vd_in[1] = 0xdead'beefU;
++  }
++  mask_span[0] = 0b0000'0001U;  // lane 0 active, lane 1 masked off.
++  freg_[1]->data_buffer()->Set<uint64_t>(0, 0x0000'ffff'ffff'3f80ULL);
++  rv_fp_->fflags()->Write(0U);
++  attach_vf();
++  instruction_->Execute(nullptr);
++  {
++    auto vd_out = vreg_[kVd]->data_buffer()->Get<uint32_t>();
++    EXPECT_EQ(vd_out[0], 0x7fc0'0000U);
++    EXPECT_EQ(vd_out[1], 0xdead'beefU);
++  }
++  EXPECT_EQ(rv_fp_->fflags()->AsUint32(), 0U);
++
++  // Masked-off sNaN in fs1 must not raise NV.
++  mask_span[0] = 0x00U;
++  freg_[1]->data_buffer()->Set<uint64_t>(0, 0xffff'ffff'ffff'7f81ULL);
++  rv_fp_->fflags()->Write(0U);
++  instruction_->Execute(nullptr);
++  EXPECT_EQ(rv_fp_->fflags()->AsUint32(), 0U);
++
++  // vl == 0 with sNaN in fs1 must not raise NV.
++  ConfigureVectorUnit((0b001 << 3) | 0b000, 0);
++  mask_span[0] = 0xffU;
++  rv_fp_->fflags()->Write(0U);
++  attach_vf();
++  instruction_->Execute(nullptr);
++  EXPECT_EQ(rv_fp_->fflags()->AsUint32(), 0U);
++
++  // 4. Negative: illegal SEW = 32 and illegal LMUL = m8 (EMUL = 16 > 8).
++  ConfigureVectorUnit((0b010 << 3) | 0b000, 4);
++  attach_vv();
++  rv_vector_->clear_vector_exception();
++  instruction_->Execute(nullptr);
++  EXPECT_TRUE(rv_vector_->vector_exception());
++
++  ConfigureVectorUnit((0b001 << 3) | 0b011, 4);
++  attach_vf();
++  rv_vector_->clear_vector_exception();
++  instruction_->Execute(nullptr);
++  EXPECT_TRUE(rv_vector_->vector_exception());
++
++  // Negative: reserved dynamic frm (5) raises vector_exception.
++  ConfigureVectorUnit((0b001 << 3) | 0b000, 4);
++  attach_vv();
++  rv_fp_->frm()->Write(5U);
++  rv_vector_->clear_vector_exception();
++  instruction_->Execute(nullptr);
++  EXPECT_TRUE(rv_vector_->vector_exception());
++  rv_fp_->SetRoundingMode(FPRoundingMode::kRoundToNearest);
++}
++
+ }  // namespace
+diff --git a/cheriot/test/riscv_cheriot_vector_fp_unary_instructions_test.cc b/cheriot/test/riscv_cheriot_vector_fp_unary_instructions_test.cc
+index 218e31c..1fac494 100644
+--- a/cheriot/test/riscv_cheriot_vector_fp_unary_instructions_test.cc
++++ b/cheriot/test/riscv_cheriot_vector_fp_unary_instructions_test.cc
+@@ -55,6 +55,7 @@ using ::mpact::sim::cheriot::Vfcvtxfv;
+ using ::mpact::sim::cheriot::Vfcvtxufv;
+ using ::mpact::sim::cheriot::Vfmvfs;
+ using ::mpact::sim::cheriot::Vfmvsf;
++using ::mpact::sim::cheriot::Vfncvtbf16ffw;
+ using ::mpact::sim::cheriot::Vfncvtffw;
+ using ::mpact::sim::cheriot::Vfncvtfxuw;
+ using ::mpact::sim::cheriot::Vfncvtfxw;
+@@ -66,6 +67,7 @@ using ::mpact::sim::cheriot::Vfncvtxufw;
+ using ::mpact::sim::cheriot::Vfrec7v;
+ using ::mpact::sim::cheriot::Vfrsqrt7v;
+ using ::mpact::sim::cheriot::Vfsqrtv;
++using ::mpact::sim::cheriot::Vfwcvtbf16ffv;
+ using ::mpact::sim::cheriot::Vfwcvtffv;
+ using ::mpact::sim::cheriot::Vfwcvtfxuv;
+ using ::mpact::sim::cheriot::Vfwcvtfxv;
+@@ -997,4 +999,216 @@ TEST_F(RiscVCheriotFPUnaryInstructionsTest, Vfwcvtxufv) {
+       });
+ }
+ 
++// Test Zvfbfmin widening BF16 -> FP32 conversion across LMUL m1/m2/m4, masking,
++// special values, fflags, and illegal SEW/EMUL rejection.
++TEST_F(RiscVCheriotFPUnaryInstructionsTest, Vfwcvtbf16ffv) {
++  auto attach_ops = [&]() {
++    ResetInstruction();
++    AppendVectorRegisterOperands({kVs2, kVmask}, {kVd});
++    instruction_->AppendDestination(
++        rv_fp_->fflags()->CreateSetDestinationOperand(0, "fflags"));
++    SetSemanticFunction(&Vfwcvtbf16ffv);
++  };
++
++  // Positive: LMUL = m1, m2, m4 with special BF16 lanes and partial mask.
++  constexpr int kLmuls[] = {0b000, 0b001, 0b010};  // m1, m2, m4.
++  constexpr uint16_t kInputs[6] = {
++      0x3fc0U,  // +1.5
++      0x0001U,  // min positive subnormal
++      0x8000U,  // -0.0
++      0x7f80U,  // +Inf
++      0x7fc1U,  // qNaN (non-canonical payload)
++      0x7f81U,  // sNaN -> canonical qNaN + NV
++  };
++  constexpr uint32_t kExpected[6] = {
++      0x3fc0'0000U, 0x0001'0000U, 0x8000'0000U,
++      0x7f80'0000U, 0x7fc0'0000U, 0x7fc0'0000U,
++  };
++  for (int lmul_bits : kLmuls) {
++    const int lmul = 1 << lmul_bits;
++    const int vl = (kVectorLengthInBytes / sizeof(uint16_t)) * lmul;
++    ConfigureVectorUnit((0b001 << 3) | lmul_bits, vl);
++    attach_ops();
++
++    // Populate vs2 across all `lmul` registers, sentinel vd across `2*lmul`.
++    for (int r = 0; r < lmul; ++r) {
++      auto span = vreg_[kVs2 + r]->data_buffer()->Get<uint16_t>();
++      for (size_t i = 0; i < span.size(); ++i) {
++        span[i] = kInputs[(r * span.size() + i) % 6];
++      }
++    }
++    for (int r = 0; r < 2 * lmul; ++r) {
++      auto span = vreg_[kVd + r]->data_buffer()->Get<uint32_t>();
++      std::fill(span.begin(), span.end(), 0xdead'beefU);
++    }
++    // Mask bit 5 (first sNaN) off on byte 0, keep others active on lane 0..4,
++    // and verify active vs inactive behavior + fflags.
++    auto mask_span = vreg_[kVmask]->data_buffer()->Get<uint8_t>();
++    std::fill(mask_span.begin(), mask_span.end(), 0x00U);
++    mask_span[0] =
++        0b0001'1111U;  // lanes 0..4 active, lane 5 (sNaN) masked off.
++    rv_fp_->fflags()->Write(0U);
++    instruction_->Execute(nullptr);
++    EXPECT_FALSE(rv_vector_->vector_exception());
++    EXPECT_EQ(rv_fp_->fflags()->AsUint32(), 0U);
++    auto vd0 = vreg_[kVd]->data_buffer()->Get<uint32_t>();
++    for (int i = 0; i < 5; ++i) {
++      EXPECT_EQ(vd0[i], kExpected[i]) << "lmul=" << lmul << " lane=" << i;
++    }
++    EXPECT_EQ(vd0[5], 0xdead'beefU);
++
++    // Now unmask all lanes (including sNaN) and verify all `vl` elements + NV.
++    std::fill(mask_span.begin(), mask_span.end(), 0xffU);
++    rv_fp_->fflags()->Write(0U);
++    instruction_->Execute(nullptr);
++    EXPECT_FALSE(rv_vector_->vector_exception());
++    EXPECT_EQ(rv_fp_->fflags()->AsUint32(), *FPExceptions::kInvalidOp);
++    const int elems_per_reg = kVectorLengthInBytes / sizeof(uint32_t);
++    for (int idx = 0; idx < vl; ++idx) {
++      uint32_t actual =
++          vreg_[kVd + idx / elems_per_reg]->data_buffer()->Get<uint32_t>(
++              idx % elems_per_reg);
++      EXPECT_EQ(actual, kExpected[idx % 6])
++          << "lmul=" << lmul << " idx=" << idx;
++    }
++  }
++
++  // Negative: illegal SEW = 32 and illegal LMUL = m8 (EMUL = 16 > 8).
++  ConfigureVectorUnit((0b010 << 3) | 0b000, 4);
++  attach_ops();
++  rv_vector_->clear_vector_exception();
++  instruction_->Execute(nullptr);
++  EXPECT_TRUE(rv_vector_->vector_exception());
++
++  ConfigureVectorUnit((0b001 << 3) | 0b011, 4);
++  attach_ops();
++  rv_vector_->clear_vector_exception();
++  instruction_->Execute(nullptr);
++  EXPECT_TRUE(rv_vector_->vector_exception());
++}
++
++// Test Zvfbfmin narrowing FP32 -> BF16 conversion across LMUL m1/m2/m4, all 5
++// rounding modes, overflow/underflow/sNaN fflags, masking, and illegal
++// SEW/EMUL.
++TEST_F(RiscVCheriotFPUnaryInstructionsTest, Vfncvtbf16ffw) {
++  auto attach_ops = [&]() {
++    ResetInstruction();
++    AppendVectorRegisterOperands({kVs2, kVmask}, {kVd});
++    instruction_->AppendDestination(
++        rv_fp_->fflags()->CreateSetDestinationOperand(0, "fflags"));
++    SetSemanticFunction(&Vfncvtbf16ffw);
++  };
++
++  // All 5 rounding modes on exact halfway tie 0x3f80'8000.
++  struct RmCase {
++    FPRoundingMode rm;
++    uint16_t expected;
++  };
++  constexpr RmCase kRmCases[] = {
++      {FPRoundingMode::kRoundToNearest, 0x3f80U},
++      {FPRoundingMode::kRoundTowardsZero, 0x3f80U},
++      {FPRoundingMode::kRoundDown, 0x3f80U},
++      {FPRoundingMode::kRoundUp, 0x3f81U},
++      {FPRoundingMode::kRoundToNearestTiesToMax, 0x3f81U},
++  };
++  ConfigureVectorUnit((0b001 << 3) | 0b000, 4);  // SEW=16, LMUL=m1, vl=4.
++  attach_ops();
++  auto mask_span = vreg_[kVmask]->data_buffer()->Get<uint8_t>();
++  std::fill(mask_span.begin(), mask_span.end(), 0xffU);
++  for (const auto& tc : kRmCases) {
++    rv_fp_->SetRoundingMode(tc.rm);
++    rv_fp_->fflags()->Write(0U);
++    auto vs2 = vreg_[kVs2]->data_buffer()->Get<uint32_t>();
++    vs2[0] = 0x3f80'8000U;  // halfway tie
++    vs2[1] = 0x3fc0'0000U;  // exact 1.5
++    vs2[2] = 0x7f7f'c000U;  // overflow -> +Inf (under RNE/RUP/RMM)
++    vs2[3] = 0x0000'4000U;  // underflow
++    instruction_->Execute(nullptr);
++    EXPECT_FALSE(rv_vector_->vector_exception());
++    EXPECT_EQ(vreg_[kVd]->data_buffer()->Get<uint16_t>(0), tc.expected);
++    EXPECT_EQ(vreg_[kVd]->data_buffer()->Get<uint16_t>(1), 0x3fc0U);
++    EXPECT_NE(rv_fp_->fflags()->AsUint32() & *FPExceptions::kInexact, 0U);
++  }
++  rv_fp_->SetRoundingMode(FPRoundingMode::kRoundToNearest);
++
++  // LMUL = m1, m2, m4 with masking and overflow/underflow/sNaN fflags.
++  constexpr uint32_t kInputs[4] = {
++      0x3fc0'0000U,  // 1.5 exact
++      0x7f7f'c000U,  // overflow -> +Inf + OF|NX
++      0x0000'4000U,  // underflow -> 0 + UF|NX
++      0x7f80'0001U,  // sNaN -> 0x7fc0 + NV
++  };
++  constexpr uint16_t kExpected[4] = {0x3fc0U, 0x7f80U, 0x0000U, 0x7fc0U};
++  for (int lmul_bits : {0b000, 0b001, 0b010}) {
++    const int lmul = 1 << lmul_bits;
++    const int vl = (kVectorLengthInBytes / sizeof(uint16_t)) * lmul;
++    ConfigureVectorUnit((0b001 << 3) | lmul_bits, vl);
++    attach_ops();
++    for (int r = 0; r < 2 * lmul; ++r) {
++      auto span = vreg_[kVs2 + r]->data_buffer()->Get<uint32_t>();
++      for (size_t i = 0; i < span.size(); ++i) {
++        span[i] = kInputs[(r * span.size() + i) % 4];
++      }
++    }
++    for (int r = 0; r < lmul; ++r) {
++      auto span = vreg_[kVd + r]->data_buffer()->Get<uint16_t>();
++      std::fill(span.begin(), span.end(), 0xdeadU);
++    }
++    // Partial masking: keep only lane 0 (exact 1.5) active; masked-off
++    // overflow/underflow/sNaN lanes must leave vd untouched and fflags clear.
++    std::fill(mask_span.begin(), mask_span.end(), 0x00U);
++    mask_span[0] = 0b0000'0001U;
++    rv_fp_->fflags()->Write(0U);
++    instruction_->Execute(nullptr);
++    EXPECT_FALSE(rv_vector_->vector_exception());
++    EXPECT_EQ(rv_fp_->fflags()->AsUint32(), 0U);
++    {
++      auto vd0 = vreg_[kVd]->data_buffer()->Get<uint16_t>();
++      EXPECT_EQ(vd0[0], 0x3fc0U) << "lmul=" << lmul;
++      for (int i = 1; i < 4; ++i) {
++        EXPECT_EQ(vd0[i], 0xdeadU) << "lmul=" << lmul << " lane=" << i;
++      }
++    }
++
++    // Unmask all lanes and verify all `vl` elements + combined fflags.
++    std::fill(mask_span.begin(), mask_span.end(), 0xffU);
++    rv_fp_->fflags()->Write(0U);
++    instruction_->Execute(nullptr);
++    EXPECT_FALSE(rv_vector_->vector_exception());
++    EXPECT_EQ(rv_fp_->fflags()->AsUint32(),
++              *FPExceptions::kInvalidOp | *FPExceptions::kOverflow |
++                  *FPExceptions::kUnderflow | *FPExceptions::kInexact);
++    const int elems_per_reg = kVectorLengthInBytes / sizeof(uint16_t);
++    for (int idx = 0; idx < vl; ++idx) {
++      uint16_t actual =
++          vreg_[kVd + idx / elems_per_reg]->data_buffer()->Get<uint16_t>(
++              idx % elems_per_reg);
++      EXPECT_EQ(actual, kExpected[idx % 4])
++          << "lmul=" << lmul << " idx=" << idx;
++    }
++  }
++
++  // Negative: illegal SEW = 32 and illegal LMUL = m8.
++  ConfigureVectorUnit((0b010 << 3) | 0b000, 4);
++  attach_ops();
++  rv_vector_->clear_vector_exception();
++  instruction_->Execute(nullptr);
++  EXPECT_TRUE(rv_vector_->vector_exception());
++
++  ConfigureVectorUnit((0b001 << 3) | 0b011, 4);
++  attach_ops();
++  rv_vector_->clear_vector_exception();
++  instruction_->Execute(nullptr);
++  EXPECT_TRUE(rv_vector_->vector_exception());
++
++  // Negative: reserved dynamic frm (5) raises vector_exception.
++  ConfigureVectorUnit((0b001 << 3) | 0b000, 4);
++  attach_ops();
++  rv_fp_->frm()->Write(5U);
++  rv_vector_->clear_vector_exception();
++  instruction_->Execute(nullptr);
++  EXPECT_TRUE(rv_vector_->vector_exception());
++  rv_fp_->SetRoundingMode(FPRoundingMode::kRoundToNearest);
++}
++
+ }  // namespace

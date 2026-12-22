@@ -171,6 +171,8 @@ use_repo(
     "linenoise",
     "llvm_firtool",
     "lowrisc_opentitan_gh",
+    "mpact-cheriot",
+    "mpact-riscv",
     "mpact-sim",
     "net_zlib",
     "nonhermetic",

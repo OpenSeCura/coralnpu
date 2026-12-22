@@ -1,0 +1,411 @@
+diff --git a/cheriot/riscv_cheriot_f.isa b/cheriot/riscv_cheriot_f.isa
+index fda14dc..2518f97 100644
+--- a/cheriot/riscv_cheriot_f.isa
++++ b/cheriot/riscv_cheriot_f.isa
+@@ -24,14 +24,14 @@ slot riscv_cheriot_f {
+   resources ThreeOp = { next_pc, frs1, frs2 : frd[0..]};
+   resources FourOp = { next_pc, frs1, frs2, frs3 : frd[0..]};
+   opcodes {
+-    flw{(: rs1, I_imm12 : ), (: : frd)},
+-      resources: { next_pc, rs1 : frd[0..]},
++    flw{(: cs1, I_imm12 : ), (: : frd)},
++      resources: { next_pc, cs1 : frd[0..]},
+       semfunc: "&RiscVILw", "&RiscVIFlwChild",
+-      disasm: "flw", "%frd, %I_imm12(%rs1)";
+-    fsw{: rs1, S_imm12, frs2},
+-      resources: { next_pc, rs1, frs2},
++      disasm: "flw", "%frd, %I_imm12(%cs1)";
++    fsw{: cs1, S_imm12, frs2},
++      resources: { next_pc, cs1, frs2},
+       semfunc: "&RV32::RiscVFSw",
+-      disasm: "fsw", "%frs2, %S_imm12(%rs1)";
++      disasm: "fsw", "%frs2, %S_imm12(%cs1)";
+     fadd_s{: frs1, frs2, rm : frd},
+       resources: ThreeOp,
+       semfunc: "&RiscVFAdd",
+diff --git a/cheriot/riscv_cheriot_instruction_helpers.h b/cheriot/riscv_cheriot_instruction_helpers.h
+index 375489c..4b741e5 100644
+--- a/cheriot/riscv_cheriot_instruction_helpers.h
++++ b/cheriot/riscv_cheriot_instruction_helpers.h
+@@ -19,6 +19,7 @@
+ 
+ #include <any>
+ #include <cstdint>
++#include <cstring>
+ #include <functional>
+ #include <limits>
+ #include <tuple>
+@@ -513,6 +514,38 @@ inline void RVCheriotStore(const Instruction* instruction) {
+   db->DecRef();
+ }
+ 
++// Writes a floating-point value (or raw FP bit pattern) to destination register
++// `dest_idx`, NaN-boxing upper bits to all ones when narrower than
++// `DstRegValue`.
++template <typename DstRegValue, typename Result>
++inline void WriteNaNBoxedFp(const Instruction* instruction, int dest_idx,
++                            Result dest_value) {
++  auto* reg = static_cast<generic::RegisterDestinationOperand<DstRegValue>*>(
++                  instruction->Destination(dest_idx))
++                  ->GetRegister();
++  if constexpr (sizeof(DstRegValue) > sizeof(Result)) {
++    using UReg = typename std::make_unsigned<DstRegValue>::type;
++    UReg dest_u_value = 0;
++    if constexpr (sizeof(Result) == sizeof(uint16_t)) {
++      uint16_t raw = 0;
++      std::memcpy(&raw, &dest_value, sizeof(raw));
++      dest_u_value = raw;
++    } else if constexpr (sizeof(Result) == sizeof(uint32_t)) {
++      uint32_t raw = 0;
++      std::memcpy(&raw, &dest_value, sizeof(raw));
++      dest_u_value = raw;
++    } else {
++      std::memcpy(&dest_u_value, &dest_value, sizeof(Result));
++    }
++    UReg reg_value = std::numeric_limits<UReg>::max();
++    constexpr int kShift = 8 * sizeof(Result);
++    reg_value = (reg_value << kShift) | dest_u_value;
++    reg->data_buffer()->template Set<DstRegValue>(0, reg_value);
++    return;
++  }
++  reg->data_buffer()->template Set<Result>(0, dest_value);
++}
++
+ // Generic helper function for binary instructions with NaN boxing. This is
+ // used for those instructions that produce results in fp registers, but are
+ // not really executing an fp operation that requires rounding.
+@@ -523,23 +556,7 @@ inline void RVCheriotBinaryNaNBoxOp(
+   Argument lhs = GetNaNBoxedSource<RegValue, Argument>(instruction, 0);
+   Argument rhs = GetNaNBoxedSource<RegValue, Argument>(instruction, 1);
+   Result dest_value = operation(lhs, rhs);
+-  auto* reg = static_cast<generic::RegisterDestinationOperand<RegValue>*>(
+-                  instruction->Destination(0))
+-                  ->GetRegister();
+-  // Check to see if we need to NaN box the result.
+-  if (sizeof(RegValue) > sizeof(Result)) {
+-    // If the floating point value is narrower than the register, the upper
+-    // bits have to be set to all ones.
+-    using UReg = typename std::make_unsigned<RegValue>::type;
+-    using UInt = typename FPTypeInfo<Result>::UIntType;
+-    auto dest_u_value = *reinterpret_cast<UInt*>(&dest_value);
+-    UReg reg_value = std::numeric_limits<UReg>::max();
+-    int shift = 8 * (sizeof(RegValue) - sizeof(Result));
+-    reg_value = (reg_value << shift) | dest_u_value;
+-    reg->data_buffer()->template Set<RegValue>(0, reg_value);
+-    return;
+-  }
+-  reg->data_buffer()->template Set<Result>(0, dest_value);
++  WriteNaNBoxedFp<RegValue, Result>(instruction, 0, dest_value);
+ }
+ 
+ // Generic helper function for unary instructions with NaN boxing.
+@@ -549,23 +566,7 @@ inline void RVCheriotUnaryNaNBoxOp(const Instruction* instruction,
+                                    std::function<Result(Argument)> operation) {
+   Argument lhs = GetNaNBoxedSource<SrcRegValue, Argument>(instruction, 0);
+   Result dest_value = operation(lhs);
+-  auto* reg = static_cast<generic::RegisterDestinationOperand<DstRegValue>*>(
+-                  instruction->Destination(0))
+-                  ->GetRegister();
+-  // Check to see if we need to NaN box the result.
+-  if (sizeof(DstRegValue) > sizeof(Result)) {
+-    // If the floating point value is narrower than the register, the upper
+-    // bits have to be set to all ones.
+-    using UReg = typename std::make_unsigned<DstRegValue>::type;
+-    using UInt = typename FPTypeInfo<Result>::UIntType;
+-    auto dest_u_value = *reinterpret_cast<UInt*>(&dest_value);
+-    UReg reg_value = std::numeric_limits<UReg>::max();
+-    int shift = 8 * (sizeof(DstRegValue) - sizeof(Result));
+-    reg_value = (reg_value << shift) | dest_u_value;
+-    reg->data_buffer()->template Set<DstRegValue>(0, reg_value);
+-    return;
+-  }
+-  reg->data_buffer()->template Set<Result>(0, dest_value);
++  WriteNaNBoxedFp<DstRegValue, Result>(instruction, 0, dest_value);
+ }
+ 
+ // Generic helper function for unary floating point instructions. The main
+@@ -598,24 +599,7 @@ inline void RVCheriotUnaryFloatNaNBoxOp(
+     res_value &= FPTypeInfo<Result>::kInfMask;
+     dest_value = *reinterpret_cast<Result*>(&res_value);
+   }
+-  auto* dest = instruction->Destination(0);
+-  auto* reg_dest =
+-      static_cast<generic::RegisterDestinationOperand<DstRegValue>*>(dest);
+-  auto* reg = reg_dest->GetRegister();
+-  // Check to see if we need to NaN box the result.
+-  if (sizeof(DstRegValue) > sizeof(Result)) {
+-    // If the floating point Value is narrower than the register, the upper
+-    // bits have to be set to all ones.
+-    using UReg = typename std::make_unsigned<DstRegValue>::type;
+-    using UInt = typename FPTypeInfo<Result>::UIntType;
+-    auto dest_u_value = *reinterpret_cast<UInt*>(&dest_value);
+-    UReg reg_value = std::numeric_limits<UReg>::max();
+-    int shift = 8 * (sizeof(DstRegValue) - sizeof(Result));
+-    reg_value = (reg_value << shift) | dest_u_value;
+-    reg->data_buffer()->template Set<DstRegValue>(0, reg_value);
+-    return;
+-  }
+-  reg->data_buffer()->template Set<Result>(0, dest_value);
++  WriteNaNBoxedFp<DstRegValue, Result>(instruction, 0, dest_value);
+ }
+ 
+ // Generic helper function for floating op instructions that do not require
+@@ -717,23 +701,7 @@ inline void RVCheriotBinaryFloatNaNBoxOp(
+     *reinterpret_cast<typename FPTypeInfo<Result>::UIntType*>(&dest_value) =
+         FPTypeInfo<Result>::kCanonicalNaN;
+   }
+-  auto* reg = static_cast<generic::RegisterDestinationOperand<Register>*>(
+-                  instruction->Destination(0))
+-                  ->GetRegister();
+-  // Check to see if we need to NaN box the result.
+-  if (sizeof(Register) > sizeof(Result)) {
+-    // If the floating point value is narrower than the register, the upper
+-    // bits have to be set to all ones.
+-    using UReg = typename std::make_unsigned<Register>::type;
+-    using UInt = typename FPTypeInfo<Result>::UIntType;
+-    auto dest_u_value = *reinterpret_cast<UInt*>(&dest_value);
+-    UReg reg_value = std::numeric_limits<UReg>::max();
+-    int shift = 8 * (sizeof(Register) - sizeof(Result));
+-    reg_value = (reg_value << shift) | dest_u_value;
+-    reg->data_buffer()->template Set<Register>(0, reg_value);
+-    return;
+-  }
+-  reg->data_buffer()->template Set<Result>(0, dest_value);
++  WriteNaNBoxedFp<Register, Result>(instruction, 0, dest_value);
+ }
+ 
+ // Generic helper function for ternary floating point instructions.
+@@ -761,23 +729,7 @@ inline void RVCheriotTernaryFloatNaNBoxOp(
+     ScopedFPStatus fp_status(rv_fp->host_fp_interface(), rm_value);
+     dest_value = operation(rs1, rs2, rs3);
+   }
+-  auto* reg = static_cast<generic::RegisterDestinationOperand<Register>*>(
+-                  instruction->Destination(0))
+-                  ->GetRegister();
+-  // Check to see if we need to NaN box the result.
+-  if (sizeof(Register) > sizeof(Result)) {
+-    // If the floating point value is narrower than the register, the upper
+-    // bits have to be set to all ones.
+-    using UReg = typename std::make_unsigned<Register>::type;
+-    using UInt = typename FPTypeInfo<Result>::UIntType;
+-    auto dest_u_value = *reinterpret_cast<UInt*>(&dest_value);
+-    UReg reg_value = std::numeric_limits<UReg>::max();
+-    int shift = 8 * (sizeof(Register) - sizeof(Result));
+-    reg_value = (reg_value << shift) | dest_u_value;
+-    reg->data_buffer()->template Set<Register>(0, reg_value);
+-    return;
+-  }
+-  reg->data_buffer()->template Set<Result>(0, dest_value);
++  WriteNaNBoxedFp<Register, Result>(instruction, 0, dest_value);
+ }
+ 
+ // Helper function to classify floating point values.
+diff --git a/cheriot/riscv_cheriot_vector_memory_instructions.cc b/cheriot/riscv_cheriot_vector_memory_instructions.cc
+index 2908aa5..0872b63 100644
+--- a/cheriot/riscv_cheriot_vector_memory_instructions.cc
++++ b/cheriot/riscv_cheriot_vector_memory_instructions.cc
+@@ -225,8 +225,8 @@ void Vsetvl(bool rd_zero, bool rs1_zero, const Instruction* inst) {
+   auto new_max_length = rv_vector->max_vector_length();
+   uint32_t vl = new_max_length;
+   if (rs1_zero && rd_zero) {  // If rs1 and rd are both zero.
+-    // If max_length changed, then there's an error, otherwise, vector length
+-    // is now vl.
++    // If max_length changed, then there's an error; otherwise keep the existing
++    // vector length unchanged (RVV 1.0 section 6.2).
+     if (old_max_length != new_max_length) {
+       // ERROR: cannot change max_vector_length.
+       // Revert, then set error flag.
+@@ -234,7 +234,6 @@ void Vsetvl(bool rd_zero, bool rs1_zero, const Instruction* inst) {
+       rv_vector->set_vector_exception();
+       return;
+     }
+-    rv_vector->set_vector_length(new_max_length);
+     return;
+   }
+   if (!rs1_zero) {  // There is a requested vector length.
+diff --git a/cheriot/test/BUILD b/cheriot/test/BUILD
+index e96a5d1..821ae3b 100644
+--- a/cheriot/test/BUILD
++++ b/cheriot/test/BUILD
+@@ -122,6 +122,7 @@ cc_test(
+     tags = ["not_run:arm"],
+     deps = [
+         "//cheriot:cheriot_state",
++        "//cheriot:instruction_helpers",
+         "//cheriot:riscv_cheriot_f",
+         "@com_google_googletest//:gtest_main",
+         "@mpact-riscv//riscv:riscv_state",
+@@ -253,9 +254,14 @@ cc_test(
+     size = "small",
+     srcs = ["cheriot_rvv_fp_decoder_test.cc"],
+     deps = [
++        "//cheriot:cheriot_state",
+         "//cheriot:riscv_cheriot_rvv_fp_decoder",
+         "@abseil-cpp//absl/log:log_sink_registry",
+         "@com_google_googletest//:gtest_main",
++        "@mpact-riscv//riscv:riscv_state",
++        "@mpact-sim//mpact/sim/generic:core",
++        "@mpact-sim//mpact/sim/generic:instruction",
++        "@mpact-sim//mpact/sim/util/memory",
+         "@mpact-sim//mpact/sim/util/other:log_sink",
+     ],
+ )
+diff --git a/cheriot/test/cheriot_rvv_fp_decoder_test.cc b/cheriot/test/cheriot_rvv_fp_decoder_test.cc
+index 68cfce7..31d6ffd 100644
+--- a/cheriot/test/cheriot_rvv_fp_decoder_test.cc
++++ b/cheriot/test/cheriot_rvv_fp_decoder_test.cc
+@@ -1,13 +1,25 @@
+ #include "cheriot/cheriot_rvv_fp_decoder.h"
+ 
++#include <cstdint>
++#include <memory>
++
+ #include "absl/log/log_sink_registry.h"
++#include "cheriot/cheriot_state.h"
+ #include "googlemock/include/gmock/gmock.h"
++#include "mpact/sim/generic/data_buffer.h"
++#include "mpact/sim/generic/instruction.h"
++#include "mpact/sim/util/memory/tagged_flat_demand_memory.h"
+ #include "mpact/sim/util/other/log_sink.h"
++#include "riscv/riscv_xstatus.h"
+ 
+ namespace {
+ 
+ using ::mpact::sim::cheriot::CheriotRVVFPDecoder;
++using ::mpact::sim::cheriot::CheriotState;
++using ::mpact::sim::cheriot::ExceptionCode;
++using ::mpact::sim::generic::Instruction;
+ using ::mpact::sim::util::LogSink;
++using ::mpact::sim::util::TaggedFlatDemandMemory;
+ 
+ TEST(RiscvCheriotRvvFpDecoderTest, Instantiation) {
+   LogSink log_sink;
+@@ -17,4 +29,54 @@ TEST(RiscvCheriotRvvFpDecoderTest, Instantiation) {
+   absl::RemoveLogSink(&log_sink);
+ }
+ 
++TEST(RiscvCheriotRvvFpDecoderTest, FlwAndFswWithNullCapabilityTrapCleanly) {
++  constexpr uint64_t kCodeAddr = 0x1000;
++  // flw f1, 0(cnull) -> imm=0, rs1=0, func3=010, rd=1, opcode=0000111
++  constexpr uint32_t kFlwCnull = 0x00002087U;
++  // fsw f1, 0(cnull) -> imm=0, rs2=1, rs1=0, func3=010, opcode=0100111
++  constexpr uint32_t kFswCnull = 0x00102027U;
++
++  auto memory = std::make_unique<TaggedFlatDemandMemory>(8);
++  CheriotState state("test", memory.get(), nullptr);
++  state.mstatus()->set_fs(3);
++  state.mstatus()->Submit();
++
++  uint64_t trap_ec = 0;
++  uint64_t trap_val = 0;
++  int trap_count = 0;
++  state.set_on_trap(
++      [&](bool, uint64_t tv, uint64_t ec, uint64_t, const Instruction*) {
++        ++trap_count;
++        trap_val = tv;
++        trap_ec = ec;
++        return true;
++      });
++
++  auto* db = state.db_factory()->Allocate<uint32_t>(2);
++  db->Set<uint32_t>(0, kFlwCnull);
++  db->Set<uint32_t>(1, kFswCnull);
++  memory->Store(kCodeAddr, db);
++  db->DecRef();
++
++  CheriotRVVFPDecoder decoder(&state, memory.get());
++
++  Instruction* flw = decoder.DecodeInstruction(kCodeAddr);
++  ASSERT_NE(flw, nullptr);
++  flw->Execute(nullptr);
++  flw->DecRef();
++  EXPECT_EQ(trap_count, 1);
++  EXPECT_EQ(trap_ec, CheriotState::kCheriExceptionCode);
++  EXPECT_EQ(trap_val & 0x1fU,
++            static_cast<uint64_t>(ExceptionCode::kCapExTagViolation));
++
++  Instruction* fsw = decoder.DecodeInstruction(kCodeAddr + 4);
++  ASSERT_NE(fsw, nullptr);
++  fsw->Execute(nullptr);
++  fsw->DecRef();
++  EXPECT_EQ(trap_count, 2);
++  EXPECT_EQ(trap_ec, CheriotState::kCheriExceptionCode);
++  EXPECT_EQ(trap_val & 0x1fU,
++            static_cast<uint64_t>(ExceptionCode::kCapExTagViolation));
++}
++
+ }  // namespace
+diff --git a/cheriot/test/riscv_cheriot_f_instructions_test.cc b/cheriot/test/riscv_cheriot_f_instructions_test.cc
+index e57f251..2638d3d 100644
+--- a/cheriot/test/riscv_cheriot_f_instructions_test.cc
++++ b/cheriot/test/riscv_cheriot_f_instructions_test.cc
+@@ -19,6 +19,7 @@
+ 
+ #include "cheriot/cheriot_register.h"
+ #include "cheriot/cheriot_state.h"
++#include "cheriot/riscv_cheriot_instruction_helpers.h"
+ #include "googletest/include/gtest/gtest.h"
+ #include "mpact/sim/generic/instruction.h"
+ #include "mpact/sim/util/memory/tagged_flat_demand_memory.h"
+@@ -62,4 +63,24 @@ TEST(RiscVCheriotFInstructionsTest, RiscVFMvwxNaNBoxesIntoFpRegister) {
+   inst->DecRef();
+ }
+ 
++TEST(RiscVCheriotFInstructionsTest, WriteNaNBoxedFp16SetsAllUpper48Bits) {
++  auto memory = std::make_unique<TaggedFlatDemandMemory>(8);
++  auto state = std::make_unique<CheriotState>("test", memory.get(), nullptr);
++  auto* dst_reg = state->GetRegister<RVFpRegister>("f1").first;
++  dst_reg->data_buffer()->Set<uint64_t>(0, 0);
++
++  auto* inst = new Instruction(kInstAddress, state.get());
++  inst->set_size(4);
++  inst->AppendDestination(dst_reg->CreateDestinationOperand(0));
++
++  ::mpact::sim::cheriot::WriteNaNBoxedFp<uint64_t, uint16_t>(inst, 0, 0x3f80U);
++  EXPECT_EQ(dst_reg->data_buffer()->Get<uint64_t>(0), 0xffff'ffff'ffff'3f80ULL);
++
++  ::mpact::sim::cheriot::WriteNaNBoxedFp<uint64_t, uint32_t>(inst, 0,
++                                                             0x3f80'0000U);
++  EXPECT_EQ(dst_reg->data_buffer()->Get<uint64_t>(0), 0xffff'ffff'3f80'0000ULL);
++
++  inst->DecRef();
++}
++
+ }  // namespace
+diff --git a/cheriot/test/riscv_cheriot_vector_memory_instructions_test.cc b/cheriot/test/riscv_cheriot_vector_memory_instructions_test.cc
+index 664ac52..adca814 100644
+--- a/cheriot/test/riscv_cheriot_vector_memory_instructions_test.cc
++++ b/cheriot/test/riscv_cheriot_vector_memory_instructions_test.cc
+@@ -1603,6 +1603,32 @@ TEST_F(RiscVCheriotVInstructionsTest, VsetvlZZ) {
+   }
+ }
+ 
++TEST_F(RiscVCheriotVInstructionsTest, VsetvlZZPreservesVectorLength) {
++  // Set e32, m4 (sew = 4, lmul = 4 -> VLMAX = kVectorLengthInBytes) with a
++  // tail vector length strictly smaller than VLMAX.
++  constexpr uint32_t kVtypeE32M4 = (0b010 << 3) | 0b010;
++  constexpr uint32_t kVtypeE16M2 = (0b001 << 3) | 0b001;
++  constexpr uint32_t kTailVl = 5;
++  ConfigureVectorUnit(kVtypeE32M4, kTailVl);
++  ASSERT_EQ(rv_vector_->vector_length(), kTailVl);
++  const int expected_vlmax = rv_vector_->max_vector_length();
++  ASSERT_GT(expected_vlmax, static_cast<int>(kTailVl));
++
++  // Switch to e16, m2 (same VLMAX) with rd=x0, rs1=x0; vl must stay kTailVl.
++  AppendRegisterOperands({kRs1Name, kRs2Name}, {kRdName});
++  SetSemanticFunction(absl::bind_front(&Vsetvl,
++                                       /*rd_zero*/ true, /*rs1_zero*/ true));
++  SetRegisterValues<uint32_t>(
++      {{kRs1Name, 0}, {kRs2Name, kVtypeE16M2}, {kRdName, 0}});
++  instruction_->Execute(nullptr);
++
++  EXPECT_FALSE(rv_vector_->vector_exception());
++  EXPECT_EQ(rv_vector_->selected_element_width(), 2);
++  EXPECT_EQ(rv_vector_->vector_length_multiplier(), 16);
++  EXPECT_EQ(rv_vector_->max_vector_length(), expected_vlmax);
++  EXPECT_EQ(rv_vector_->vector_length(), kTailVl);
++}
++
+ // This tests the semantic function for the VleN and VlseN instructions. VleN
+ // is just a unit stride Vlse.
+ TEST_F(RiscVCheriotVInstructionsTest, Vle8) {

@@ -1,0 +1,111 @@
+diff --git a/cheriot/riscv_cheriot_instruction_helpers.h b/cheriot/riscv_cheriot_instruction_helpers.h
+index cd7bffc..375489c 100644
+--- a/cheriot/riscv_cheriot_instruction_helpers.h
++++ b/cheriot/riscv_cheriot_instruction_helpers.h
+@@ -562,7 +562,6 @@ inline void RVCheriotUnaryNaNBoxOp(const Instruction* instruction,
+     UReg reg_value = std::numeric_limits<UReg>::max();
+     int shift = 8 * (sizeof(DstRegValue) - sizeof(Result));
+     reg_value = (reg_value << shift) | dest_u_value;
+-    WriteCapIntResult(instruction, 0, reg_value);
+     reg->data_buffer()->template Set<DstRegValue>(0, reg_value);
+     return;
+   }
+diff --git a/cheriot/test/BUILD b/cheriot/test/BUILD
+index 4184f8d..e96a5d1 100644
+--- a/cheriot/test/BUILD
++++ b/cheriot/test/BUILD
+@@ -113,6 +113,23 @@ cc_test(
+     ],
+ )
+ 
++cc_test(
++    name = "riscv_cheriot_f_instructions_test",
++    size = "small",
++    srcs = [
++        "riscv_cheriot_f_instructions_test.cc",
++    ],
++    tags = ["not_run:arm"],
++    deps = [
++        "//cheriot:cheriot_state",
++        "//cheriot:riscv_cheriot_f",
++        "@com_google_googletest//:gtest_main",
++        "@mpact-riscv//riscv:riscv_state",
++        "@mpact-sim//mpact/sim/generic:instruction",
++        "@mpact-sim//mpact/sim/util/memory",
++    ],
++)
++
+ cc_test(
+     name = "riscv_cheriot_zicsr_instructions_test",
+     size = "small",
+diff --git a/cheriot/test/riscv_cheriot_f_instructions_test.cc b/cheriot/test/riscv_cheriot_f_instructions_test.cc
+new file mode 100644
+index 0000000..e57f251
+--- /dev/null
++++ b/cheriot/test/riscv_cheriot_f_instructions_test.cc
+@@ -0,0 +1,65 @@
++// Copyright 2026 Google LLC
++//
++// Licensed under the Apache License, Version 2.0 (the "License");
++// you may not use this file except in compliance with the License.
++// You may obtain a copy of the License at
++//
++//     https://www.apache.org/licenses/LICENSE-2.0
++//
++// Unless required by applicable law or agreed to in writing, software
++// distributed under the License is distributed on an "AS IS" BASIS,
++// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++// See the License for the specific language governing permissions and
++// limitations under the License.
++
++#include "cheriot/riscv_cheriot_f_instructions.h"
++
++#include <cstdint>
++#include <memory>
++
++#include "cheriot/cheriot_register.h"
++#include "cheriot/cheriot_state.h"
++#include "googletest/include/gtest/gtest.h"
++#include "mpact/sim/generic/instruction.h"
++#include "mpact/sim/util/memory/tagged_flat_demand_memory.h"
++#include "riscv/riscv_register.h"
++
++namespace {
++
++using ::mpact::sim::cheriot::CheriotRegister;
++using ::mpact::sim::cheriot::CheriotState;
++using ::mpact::sim::cheriot::RiscVFMvwx;
++using ::mpact::sim::generic::Instruction;
++using ::mpact::sim::riscv::RVFpRegister;
++using ::mpact::sim::util::TaggedFlatDemandMemory;
++
++constexpr uint32_t kInstAddress = 0x1000;
++
++TEST(RiscVCheriotFInstructionsTest, RiscVFMvwxNaNBoxesIntoFpRegister) {
++  auto memory = std::make_unique<TaggedFlatDemandMemory>(8);
++  auto state = std::make_unique<CheriotState>("test", memory.get(), nullptr);
++  auto* src_reg = state->GetRegister<CheriotRegister>("c1").first;
++  auto* dst_reg = state->GetRegister<RVFpRegister>("f1").first;
++  auto* neighbor_reg = state->GetRegister<RVFpRegister>("f2").first;
++  neighbor_reg->data_buffer()->Set<uint64_t>(0, 0x1234'5678'9abc'def0ULL);
++
++  auto* inst = new Instruction(kInstAddress, state.get());
++  inst->set_size(4);
++  inst->AppendSource(src_reg->CreateSourceOperand());
++  inst->AppendDestination(dst_reg->CreateDestinationOperand(0));
++  inst->set_semantic_function(&RiscVFMvwx);
++
++  src_reg->set_address(0x3f80'0000U);
++  inst->Execute(nullptr);
++  EXPECT_EQ(dst_reg->data_buffer()->Get<uint64_t>(0), 0xffff'ffff'3f80'0000ULL);
++  EXPECT_EQ(neighbor_reg->data_buffer()->Get<uint64_t>(0),
++            0x1234'5678'9abc'def0ULL);
++
++  src_reg->set_address(0xdead'beefU);
++  inst->Execute(nullptr);
++  EXPECT_EQ(dst_reg->data_buffer()->Get<uint64_t>(0), 0xffff'ffff'dead'beefULL);
++
++  inst->DecRef();
++}
++
++}  // namespace
