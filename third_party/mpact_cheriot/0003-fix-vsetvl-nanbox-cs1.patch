@@ -224,7 +224,7 @@ index 2908aa5..0872b63 100644
    }
    if (!rs1_zero) {  // There is a requested vector length.
 diff --git a/cheriot/test/BUILD b/cheriot/test/BUILD
-index 0b712b4..c117fa6 100644
+index 0b712b4..6c52324 100644
 --- a/cheriot/test/BUILD
 +++ b/cheriot/test/BUILD
 @@ -140,6 +140,7 @@ cc_test(
@@ -235,7 +235,7 @@ index 0b712b4..c117fa6 100644
          "//cheriot:riscv_cheriot_f",
          "@com_google_googletest//:gtest_main",
          "@mpact-riscv//riscv:riscv_state",
-@@ -271,9 +272,14 @@ cc_test(
+@@ -271,9 +272,13 @@ cc_test(
      size = "small",
      srcs = ["cheriot_rvv_fp_decoder_test.cc"],
      deps = [
@@ -243,7 +243,6 @@ index 0b712b4..c117fa6 100644
          "//cheriot:riscv_cheriot_rvv_fp_decoder",
          "@abseil-cpp//absl/log:log_sink_registry",
          "@com_google_googletest//:gtest_main",
-+        "@mpact-riscv//riscv:riscv_state",
 +        "@mpact-sim//mpact/sim/generic:core",
 +        "@mpact-sim//mpact/sim/generic:instruction",
 +        "@mpact-sim//mpact/sim/util/memory",
@@ -251,10 +250,10 @@ index 0b712b4..c117fa6 100644
      ],
  )
 diff --git a/cheriot/test/cheriot_rvv_fp_decoder_test.cc b/cheriot/test/cheriot_rvv_fp_decoder_test.cc
-index 68cfce7..31d6ffd 100644
+index 68cfce7..c4f6547 100644
 --- a/cheriot/test/cheriot_rvv_fp_decoder_test.cc
 +++ b/cheriot/test/cheriot_rvv_fp_decoder_test.cc
-@@ -1,13 +1,25 @@
+@@ -1,13 +1,24 @@
  #include "cheriot/cheriot_rvv_fp_decoder.h"
  
 +#include <cstdint>
@@ -267,7 +266,6 @@ index 68cfce7..31d6ffd 100644
 +#include "mpact/sim/generic/instruction.h"
 +#include "mpact/sim/util/memory/tagged_flat_demand_memory.h"
  #include "mpact/sim/util/other/log_sink.h"
-+#include "riscv/riscv_xstatus.h"
  
  namespace {
  
@@ -280,7 +278,7 @@ index 68cfce7..31d6ffd 100644
  
  TEST(RiscvCheriotRvvFpDecoderTest, Instantiation) {
    LogSink log_sink;
-@@ -17,4 +29,54 @@ TEST(RiscvCheriotRvvFpDecoderTest, Instantiation) {
+@@ -17,4 +28,54 @@ TEST(RiscvCheriotRvvFpDecoderTest, Instantiation) {
    absl::RemoveLogSink(&log_sink);
  }
  
@@ -336,7 +334,7 @@ index 68cfce7..31d6ffd 100644
 +
  }  // namespace
 diff --git a/cheriot/test/riscv_cheriot_f_instructions_test.cc b/cheriot/test/riscv_cheriot_f_instructions_test.cc
-index e57f251..2638d3d 100644
+index 7d8c9b6..49b262c 100644
 --- a/cheriot/test/riscv_cheriot_f_instructions_test.cc
 +++ b/cheriot/test/riscv_cheriot_f_instructions_test.cc
 @@ -19,6 +19,7 @@
@@ -344,7 +342,7 @@ index e57f251..2638d3d 100644
  #include "cheriot/cheriot_register.h"
  #include "cheriot/cheriot_state.h"
 +#include "cheriot/riscv_cheriot_instruction_helpers.h"
- #include "googletest/include/gtest/gtest.h"
+ #include "googlemock/include/gmock/gmock.h"
  #include "mpact/sim/generic/instruction.h"
  #include "mpact/sim/util/memory/tagged_flat_demand_memory.h"
 @@ -62,4 +63,24 @@ TEST(RiscVCheriotFInstructionsTest, RiscVFMvwxNaNBoxesIntoFpRegister) {

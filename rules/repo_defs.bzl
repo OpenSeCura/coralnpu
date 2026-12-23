@@ -119,7 +119,8 @@ def define_mpact_repos():
             "@coralnpu_hw//third_party/mpact_cheriot:0003-fix-vsetvl-nanbox-cs1.patch",
             "@coralnpu_hw//third_party/mpact_cheriot:0004-add-bf16-instructions.patch",
             "@coralnpu_hw//third_party/mpact_cheriot:0005-add-mstatus-vs-ms-csr.patch",
-            "@coralnpu_hw//third_party/mpact_cheriot:0006-add-zvt-v04-support.patch",
+            "@coralnpu_hw//third_party/mpact_cheriot:0006-add-zvt-state-and-mtype-csr.patch",
+            "@coralnpu_hw//third_party/mpact_cheriot:0007-add-zvt-v04-instructions-and-decoder.patch",
         ],
         patch_args = ["-p1"],
     )

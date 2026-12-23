@@ -234,7 +234,7 @@
   "moduleExtensions": {
     "//rules:extensions.bzl%coralnpu_deps_ext": {
       "general": {
-        "bzlTransitiveDigest": "/ZDy2fQDJ1Bzhc4HsaNnCSxiwZhLs+r2p7w+fdMmkuA=",
+        "bzlTransitiveDigest": "mBzzov/f3weB+GCIAEG5wPV5rWmPz+XpPxTw9XFg8fA=",
         "usagesDigest": "1CqV4EO7uDyVS9gQSAvjLugLlCTYAZrVJ16YUY5hgpI=",
         "recordedInputs": [
           "REPO_MAPPING:,bazel_tools bazel_tools",
@@ -455,7 +455,8 @@
                 "@@//third_party/mpact_cheriot:0003-fix-vsetvl-nanbox-cs1.patch",
                 "@@//third_party/mpact_cheriot:0004-add-bf16-instructions.patch",
                 "@@//third_party/mpact_cheriot:0005-add-mstatus-vs-ms-csr.patch",
-                "@@//third_party/mpact_cheriot:0006-add-zvt-v04-support.patch"
+                "@@//third_party/mpact_cheriot:0006-add-zvt-state-and-mtype-csr.patch",
+                "@@//third_party/mpact_cheriot:0007-add-zvt-v04-instructions-and-decoder.patch"
               ],
               "patch_args": [
                 "-p1"

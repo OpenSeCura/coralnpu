@@ -40,7 +40,7 @@ index 57153ef..0b712b4 100644
      size = "small",
 diff --git a/cheriot/test/riscv_cheriot_f_instructions_test.cc b/cheriot/test/riscv_cheriot_f_instructions_test.cc
 new file mode 100644
-index 0000000..e57f251
+index 0000000..7d8c9b6
 --- /dev/null
 +++ b/cheriot/test/riscv_cheriot_f_instructions_test.cc
 @@ -0,0 +1,65 @@
@@ -65,7 +65,7 @@ index 0000000..e57f251
 +
 +#include "cheriot/cheriot_register.h"
 +#include "cheriot/cheriot_state.h"
-+#include "googletest/include/gtest/gtest.h"
++#include "googlemock/include/gmock/gmock.h"
 +#include "mpact/sim/generic/instruction.h"
 +#include "mpact/sim/util/memory/tagged_flat_demand_memory.h"
 +#include "riscv/riscv_register.h"

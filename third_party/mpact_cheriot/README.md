@@ -24,9 +24,11 @@ bare-metal RVV, BF16, and ZVT kernel test suites under `tests/cheriot/`.
 5. `0004-add-bf16-instructions.patch`: Add native `Zfbfmin`, `Zvfbfmin`, and
    `Zvfbfwma` BF16 instructions backed by `@mpact-sim//mpact/sim/generic:fp_helpers`.
 6. `0005-add-mstatus-vs-ms-csr.patch`: Add `mstatus.VS`/`MS` tracking,
-   read-only/ZVT CSR permission checks, and RVV decode/config fixes.
-7. `0006-add-zvt-v04-support.patch`: Add self-contained ZVT v0.4 matrix state,
-   instructions, and `CheriotRVVFPZvtDecoder`.
+   read-only CSR permission checks, and RVV decode/config fixes.
+7. `0006-add-zvt-state-and-mtype-csr.patch`: Add self-contained ZVT v0.4 tile
+   state (`CheriotZvtMatrixState`) and `mtype` CSR (`0xC23`) support.
+8. `0007-add-zvt-v04-instructions-and-decoder.patch`: Add ZVT v0.4 instruction
+   semantics, `CheriotRVVFPZvtDecoder`, and unit tests.
 
 ## Removal Plan
 

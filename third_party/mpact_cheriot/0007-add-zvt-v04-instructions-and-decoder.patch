@@ -1,5 +1,5 @@
 diff --git a/cheriot/BUILD b/cheriot/BUILD
-index 1ea6bea..39cf36b 100644
+index b81f428..41dc959 100644
 --- a/cheriot/BUILD
 +++ b/cheriot/BUILD
 @@ -29,9 +29,13 @@ exports_files([
@@ -69,34 +69,10 @@ index 1ea6bea..39cf36b 100644
  cc_library(
      name = "riscv_cheriot_instructions",
      srcs = [
-@@ -324,6 +367,86 @@ cc_library(
+@@ -346,6 +389,62 @@ cc_library(
      ],
  )
  
-+cc_library(
-+    name = "cheriot_zvt_state",
-+    srcs = [
-+        "cheriot_zvt_state.cc",
-+    ],
-+    hdrs = [
-+        "cheriot_zvt_state.h",
-+    ],
-+    tags = ["not_run:arm"],
-+    deps = [
-+        ":cheriot_state",
-+        ":cheriot_vector_state",
-+        "@abseil-cpp//absl/base:nullability",
-+        "@abseil-cpp//absl/memory",
-+        "@abseil-cpp//absl/status",
-+        "@abseil-cpp//absl/status:statusor",
-+        "@abseil-cpp//absl/strings",
-+        "@mpact-riscv//riscv:riscv_state",
-+        "@mpact-sim//mpact/sim/generic:core",
-+        "@mpact-sim//mpact/sim/generic:instruction",
-+        "@mpact-sim//mpact/sim/generic:type_helpers",
-+    ],
-+)
-+
 +cc_library(
 +    name = "riscv_cheriot_zvt",
 +    srcs = [
@@ -156,7 +132,7 @@ index 1ea6bea..39cf36b 100644
  cc_library(
      name = "instruction_helpers",
      hdrs = [
-@@ -473,6 +596,36 @@ cc_library(
+@@ -495,6 +594,36 @@ cc_library(
      ],
  )
  
@@ -195,10 +171,10 @@ index 1ea6bea..39cf36b 100644
      srcs = [
 diff --git a/cheriot/cheriot_rvv_fp_zvt_decoder.cc b/cheriot/cheriot_rvv_fp_zvt_decoder.cc
 new file mode 100644
-index 0000000..d5fd3c1
+index 0000000..fdb09e0
 --- /dev/null
 +++ b/cheriot/cheriot_rvv_fp_zvt_decoder.cc
-@@ -0,0 +1,92 @@
+@@ -0,0 +1,93 @@
 +// Copyright 2026 Google LLC
 +//
 +// Licensed under the Apache License, Version 2.0 (the "License");
@@ -268,7 +244,8 @@ index 0000000..d5fd3c1
 +    return inst;
 +  }
 +
-+  if (address > state_->max_physical_address()) {
++  if (address < state_->min_physical_address() ||
++      address > state_->max_physical_address()) {
 +    auto* inst = new generic::Instruction(0, state_);
 +    inst->set_size(0);
 +    inst->SetDisassemblyString("Instruction access fault");
@@ -293,10 +270,10 @@ index 0000000..d5fd3c1
 +}  // namespace mpact
 diff --git a/cheriot/cheriot_rvv_fp_zvt_decoder.h b/cheriot/cheriot_rvv_fp_zvt_decoder.h
 new file mode 100644
-index 0000000..9006a25
+index 0000000..2d1f8f6
 --- /dev/null
 +++ b/cheriot/cheriot_rvv_fp_zvt_decoder.h
-@@ -0,0 +1,82 @@
+@@ -0,0 +1,83 @@
 +// Copyright 2026 Google LLC
 +//
 +// Licensed under the Apache License, Version 2.0 (the "License");
@@ -355,6 +332,7 @@ index 0000000..9006a25
 +    return static_cast<int>(OpcodeEnum::kPastMaxValue);
 +  }
 +  const char* GetOpcodeName(int index) const override {
++    if (index < 0 || index >= GetNumOpcodes()) return "";
 +    return isa32_rvv_fp_zvt::kOpcodeNames[index];
 +  }
 +
@@ -381,10 +359,10 @@ index 0000000..9006a25
 +#endif  // MPACT_CHERIOT_CHERIOT_RVV_FP_ZVT_DECODER_H_
 diff --git a/cheriot/cheriot_zvt_getters.h b/cheriot/cheriot_zvt_getters.h
 new file mode 100644
-index 0000000..742cae4
+index 0000000..3b936e4
 --- /dev/null
 +++ b/cheriot/cheriot_zvt_getters.h
-@@ -0,0 +1,161 @@
+@@ -0,0 +1,180 @@
 +// Copyright 2026 Google LLC
 +//
 +// Licensed under the Apache License, Version 2.0 (the "License");
@@ -415,6 +393,7 @@ index 0000000..742cae4
 +#include "cheriot/cheriot_getter_helpers.h"
 +#include "cheriot/cheriot_state.h"
 +#include "cheriot/riscv_cheriot_encoding_common.h"
++#include "mpact/sim/generic/devnull_operand.h"
 +#include "mpact/sim/generic/immediate_operand.h"
 +#include "mpact/sim/generic/operand_interface.h"
 +#include "mpact/sim/generic/register.h"
@@ -430,11 +409,19 @@ index 0000000..742cae4
 +template <typename RegType>
 +::mpact::sim::generic::SourceOperandInterface* GetCheriotVectorGroupSourceOp(
 +    CheriotState* state, int reg_num, int num_regs) {
++  auto make_fallback = [&]() -> ::mpact::sim::generic::SourceOperandInterface* {
++    return new ::mpact::sim::generic::ImmediateOperand<uint32_t>(
++        0, absl::StrCat(CheriotState::kVregPrefix, reg_num));
++  };
++  if (state == nullptr || reg_num < 0 || reg_num >= 32 || num_regs <= 0) {
++    return make_fallback();
++  }
 +  std::vector<::mpact::sim::generic::RegisterBase*> group;
 +  group.reserve(std::min(num_regs, 32 - reg_num));
 +  for (int i = 0; i < num_regs && (reg_num + i) < 32; ++i) {
 +    auto [reg, unused] = state->GetRegister<RegType>(
 +        absl::StrCat(CheriotState::kVregPrefix, reg_num + i));
++    if (reg == nullptr) return make_fallback();
 +    group.push_back(reg);
 +  }
 +  return new ::mpact::sim::riscv::RV32VectorSourceOperand(
@@ -446,11 +433,21 @@ index 0000000..742cae4
 +::mpact::sim::generic::DestinationOperandInterface*
 +GetCheriotVectorGroupDestinationOp(CheriotState* state, int latency,
 +                                   int reg_num, int num_regs) {
++  if (state == nullptr) return nullptr;
++  auto make_fallback =
++      [&]() -> ::mpact::sim::generic::DestinationOperandInterface* {
++    return new ::mpact::sim::generic::DevNullOperand<uint32_t>(
++        state, {1}, absl::StrCat(CheriotState::kVregPrefix, reg_num));
++  };
++  if (reg_num < 0 || reg_num >= 32 || num_regs <= 0) {
++    return make_fallback();
++  }
 +  std::vector<::mpact::sim::generic::RegisterBase*> group;
 +  group.reserve(std::min(num_regs, 32 - reg_num));
 +  for (int i = 0; i < num_regs && (reg_num + i) < 32; ++i) {
 +    auto [reg, unused] = state->GetRegister<RegType>(
 +        absl::StrCat(CheriotState::kVregPrefix, reg_num + i));
++    if (reg == nullptr) return make_fallback();
 +    group.push_back(reg);
 +  }
 +  return new ::mpact::sim::riscv::RV32VectorDestinationOperand(
@@ -546,384 +543,6 @@ index 0000000..742cae4
 +}  // namespace mpact
 +
 +#endif  // MPACT_CHERIOT_CHERIOT_ZVT_GETTERS_H_
-diff --git a/cheriot/cheriot_zvt_state.cc b/cheriot/cheriot_zvt_state.cc
-new file mode 100644
-index 0000000..7da5888
---- /dev/null
-+++ b/cheriot/cheriot_zvt_state.cc
-@@ -0,0 +1,176 @@
-+// Copyright 2026 Google LLC
-+//
-+// Licensed under the Apache License, Version 2.0 (the "License");
-+// you may not use this file except in compliance with the License.
-+// You may obtain a copy of the License at
-+//
-+//     http://www.apache.org/licenses/LICENSE-2.0
-+//
-+// Unless required by applicable law or agreed to in writing, software
-+// distributed under the License is distributed on an "AS IS" BASIS,
-+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-+// See the License for the specific language governing permissions and
-+// limitations under the License.
-+
-+#include "cheriot/cheriot_zvt_state.h"
-+
-+#include <cstdint>
-+#include <memory>
-+
-+#include "absl/base/nullability.h"
-+#include "absl/memory/memory.h"
-+#include "absl/status/status.h"
-+#include "absl/status/statusor.h"
-+#include "absl/strings/str_cat.h"
-+#include "cheriot/cheriot_state.h"
-+#include "cheriot/cheriot_vector_state.h"
-+#include "mpact/sim/generic/instruction.h"
-+#include "mpact/sim/generic/type_helpers.h"
-+#include "riscv/riscv_state.h"
-+
-+namespace mpact {
-+namespace sim {
-+namespace cheriot {
-+
-+using ::mpact::sim::generic::operator*;  // NOLINT(misc-unused-using-decls)
-+using RV_EC = ::mpact::sim::riscv::ExceptionCode;
-+
-+namespace {
-+
-+int GetTileAlignment(int tile_element_width_bits) {
-+  int ntiles = 16;
-+  if (tile_element_width_bits == 16) {
-+    ntiles = 8;
-+  } else if (tile_element_width_bits == 32) {
-+    ntiles = 4;
-+  } else if (tile_element_width_bits == 64) {
-+    ntiles = 8;
-+  }
-+  return 16 / ntiles;
-+}
-+
-+}  // namespace
-+
-+uint32_t CheriotMtypeCsr::AsUint32() {
-+  auto* state = matrix_state_->cheriot_state();
-+  if (state->mstatus()->vs() == 0) {
-+    state->Trap(/*is_interrupt=*/false, 0, *RV_EC::kIllegalInstruction, 0,
-+                nullptr);
-+    return 0;
-+  }
-+  return matrix_state_->mtype();
-+}
-+
-+uint64_t CheriotMtypeCsr::AsUint64() { return AsUint32(); }
-+
-+void CheriotMtypeCsr::Write(uint32_t /*value*/) {
-+  matrix_state_->cheriot_state()->Trap(
-+      /*is_interrupt=*/false, 0, *RV_EC::kIllegalInstruction, 0, nullptr);
-+}
-+
-+void CheriotMtypeCsr::Write(uint64_t /*value*/) {
-+  matrix_state_->cheriot_state()->Trap(
-+      /*is_interrupt=*/false, 0, *RV_EC::kIllegalInstruction, 0, nullptr);
-+}
-+
-+void CheriotMtypeCsr::Reset() { matrix_state_->ResetMtype(); }
-+
-+absl::StatusOr<std::unique_ptr<CheriotZvtMatrixState>>
-+CheriotZvtMatrixState::Create(CheriotState* absl_nonnull state,
-+                              int tile_elements) {
-+  if (tile_elements < 4) {
-+    return absl::InvalidArgumentError("Tile element width must be >= 4");
-+  }
-+  if ((tile_elements & (tile_elements - 1)) != 0) {
-+    return absl::InvalidArgumentError(
-+        absl::StrCat("TE must be a power of two: ", tile_elements));
-+  }
-+  auto matrix =
-+      absl::WrapUnique(new CheriotZvtMatrixState(state, tile_elements));
-+  auto status = state->csr_set()->AddCsr(&matrix->mtype_csr_);
-+  if (!status.ok()) return status;
-+  return matrix;
-+}
-+
-+CheriotZvtMatrixState::CheriotZvtMatrixState(CheriotState* absl_nonnull state,
-+                                             int tile_elements)
-+    : state_(state), tile_elements_(tile_elements), mtype_csr_(this, state) {
-+  tile_buffer_.reset(state_->db_factory()->Allocate<uint8_t>(
-+      16 * tile_elements * tile_elements));
-+  for (auto& byte : tile_buffer_->Get<uint8_t>()) {
-+    byte = 0;
-+  }
-+}
-+
-+CheriotZvtMatrixState::~CheriotZvtMatrixState() {
-+  state_->csr_set()->RemoveCsr(kCheriotMtypeCsrIndex).IgnoreError();
-+}
-+
-+int CheriotZvtMatrixState::sew_bytes() const {
-+  auto* rv_vector = state_->rv_vector();
-+  return rv_vector == nullptr ? 1 : rv_vector->selected_element_width();
-+}
-+
-+// Aligned with VectorMatrix VmTile.v `tileOff` across TEW = 8/16/32/64.
-+absl::StatusOr<int> CheriotZvtMatrixState::GetPunningOffset(
-+    int tile, int row, int col, int tile_element_width) const {
-+  const int te = tile_elements_;
-+  const int ete = effective_tile_edge(tile_element_width);
-+  if (tile < 0 || tile >= 16 || row < 0 || row >= ete || col < 0 ||
-+      col >= ete) {
-+    return absl::InvalidArgumentError(
-+        absl::StrCat("Out-of-range tile coordinates: tile=", tile, " row=", row,
-+                     " col=", col, " tew=", tile_element_width));
-+  }
-+  const int major = ((row / 2) % (te / 4)) * (te / 4) + (col / 4);
-+  int ptile = 0;
-+  int major_offset = major;
-+  int minor_offset = 0;
-+  switch (tile_element_width) {
-+    case 8: {
-+      ptile = tile;
-+      minor_offset = (2 * (row / (te / 2)) + (row % 2)) * 4 + (col % 4);
-+      break;
-+    }
-+    case 16: {
-+      ptile = (tile & 14) + (row / (te / 2));
-+      minor_offset = (row % 2) * 4 + (col % 2) * 2 + ((col / 2) % 2) * 8;
-+      break;
-+    }
-+    case 32: {
-+      ptile = (tile & 12) + 2 * (row / (te / 2)) + ((col / 2) % 2);
-+      minor_offset = (row % 2) * 8 + (col % 2) * 4;
-+      break;
-+    }
-+    case 64: {
-+      ptile = (tile & 14) + (row / (te / 4));
-+      major_offset = (row % (te / 4)) * (te / 4) + (col / 2);
-+      minor_offset = (col % 2) * 8;
-+      break;
-+    }
-+    default:
-+      return absl::InvalidArgumentError(
-+          absl::StrCat("Invalid tile element width: ", tile_element_width));
-+  }
-+  return (ptile * te * te) + (major_offset * 16) + minor_offset;
-+}
-+
-+bool CheriotZvtMatrixState::IsValidTile(int tile, int tew_bits) const {
-+  return tile >= 0 && tile < 16 && (tile % GetTileAlignment(tew_bits)) == 0;
-+}
-+
-+int CheriotZvtMatrixState::MaskTssTile(int tile, int tile_element_width) const {
-+  return tile & ~(GetTileAlignment(tile_element_width) - 1);
-+}
-+
-+absl::StatusOr<CheriotZvtMatrixState*> GetCheriotMatrixState(
-+    const ::mpact::sim::generic::Instruction* inst) {
-+  auto* state = static_cast<CheriotState*>(inst->state());
-+  auto result = state->csr_set()->GetCsr(kCheriotMtypeCsrIndex);
-+  if (!result.ok()) return result.status();
-+  return static_cast<CheriotMtypeCsr*>(*result)->matrix_state();
-+}
-+
-+}  // namespace cheriot
-+}  // namespace sim
-+}  // namespace mpact
-diff --git a/cheriot/cheriot_zvt_state.h b/cheriot/cheriot_zvt_state.h
-new file mode 100644
-index 0000000..56547ea
---- /dev/null
-+++ b/cheriot/cheriot_zvt_state.h
-@@ -0,0 +1,190 @@
-+// Copyright 2026 Google LLC
-+//
-+// Licensed under the Apache License, Version 2.0 (the "License");
-+// you may not use this file except in compliance with the License.
-+// You may obtain a copy of the License at
-+//
-+//     http://www.apache.org/licenses/LICENSE-2.0
-+//
-+// Unless required by applicable law or agreed to in writing, software
-+// distributed under the License is distributed on an "AS IS" BASIS,
-+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-+// See the License for the specific language governing permissions and
-+// limitations under the License.
-+
-+// Self-contained architectural state for the RISC-V Vector Matrix Extension
-+// (Zvt v0.4) on CHERIoT.
-+
-+#ifndef MPACT_CHERIOT_CHERIOT_ZVT_STATE_H_
-+#define MPACT_CHERIOT_CHERIOT_ZVT_STATE_H_
-+
-+#include <cstdint>
-+#include <cstring>
-+#include <memory>
-+
-+#include "absl/base/nullability.h"
-+#include "absl/status/status.h"
-+#include "absl/status/statusor.h"
-+#include "cheriot/cheriot_state.h"
-+#include "mpact/sim/generic/data_buffer.h"
-+#include "mpact/sim/generic/instruction.h"
-+#include "riscv/riscv_csr.h"
-+
-+namespace mpact {
-+namespace sim {
-+namespace cheriot {
-+
-+// mtype CSR address (unprivileged, read-only). Zvt v0.4 spec 15.1.1.2.
-+inline constexpr uint64_t kCheriotMtypeCsrIndex = 0xC23;
-+
-+// mtype CSR bit layout:
-+//   [1:0]   mtwiden (0 => unconfigured; otherwise TWIDEN = 1 << (mtwiden - 1))
-+//   [7:5]   tk      (0..KMAX)
-+//   [23:10] tm      (0..TE)
-+inline constexpr uint32_t kCheriotMtypeMtwidenShift = 0;
-+inline constexpr uint32_t kCheriotMtypeMtwidenMask = 0x3U;
-+inline constexpr uint32_t kCheriotMtypeTkShift = 5;
-+inline constexpr uint32_t kCheriotMtypeTkMask = 0x7U;
-+inline constexpr uint32_t kCheriotMtypeTmShift = 10;
-+inline constexpr uint32_t kCheriotMtypeTmMask = 0x3FFFU;
-+
-+// Default tile-edge dimension (TE = VLEN / 8 = 32 for VLEN = 256).
-+inline constexpr int kCheriotZvtDefaultTe = 32;
-+
-+class CheriotZvtMatrixState;
-+
-+// Read-only `mtype` CSR backed by CheriotZvtMatrixState.
-+class CheriotMtypeCsr : public ::mpact::sim::riscv::RiscVSimpleCsr<uint32_t> {
-+ public:
-+  CheriotMtypeCsr(CheriotZvtMatrixState* matrix_state, CheriotState* state)
-+      : ::mpact::sim::riscv::RiscVSimpleCsr<uint32_t>(
-+            "mtype", kCheriotMtypeCsrIndex, /*read_mask=*/0xFFFF'FFFFu,
-+            /*write_mask=*/0x0u, state),
-+        matrix_state_(matrix_state) {}
-+
-+  uint32_t AsUint32() override;
-+  uint64_t AsUint64() override;
-+  void Write(uint32_t value) override;
-+  void Write(uint64_t value) override;
-+  void Reset() override;
-+
-+  CheriotZvtMatrixState* matrix_state() const { return matrix_state_; }
-+
-+ private:
-+  CheriotZvtMatrixState* matrix_state_;
-+};
-+
-+// Self-contained ZVT tile state (16 * TE * TE bytes) and mtype CSR owner.
-+class CheriotZvtMatrixState {
-+ public:
-+  struct DataBufferDeleter {
-+    void operator()(::mpact::sim::generic::DataBuffer* db) const {
-+      if (db != nullptr) db->DecRef();
-+    }
-+  };
-+  using SafeDataBuffer =
-+      std::unique_ptr<::mpact::sim::generic::DataBuffer, DataBufferDeleter>;
-+
-+  static absl::StatusOr<std::unique_ptr<CheriotZvtMatrixState>> Create(
-+      CheriotState* absl_nonnull state,
-+      int tile_elements = kCheriotZvtDefaultTe);
-+
-+  ~CheriotZvtMatrixState();
-+
-+  CheriotZvtMatrixState(const CheriotZvtMatrixState&) = delete;
-+  CheriotZvtMatrixState& operator=(const CheriotZvtMatrixState&) = delete;
-+
-+  int tile_elements() const { return tile_elements_; }
-+  int tile_buffer_bytes() const { return tile_buffer_->size<uint8_t>(); }
-+  CheriotState* cheriot_state() const { return state_; }
-+
-+  // Byte offset into tile_buffer_ for (tile, row, col) at tile_element_width
-+  // (8/16/32/64 bits), aligned with VectorMatrix VmTile.v `tileOff`.
-+  absl::StatusOr<int> GetPunningOffset(int tile, int row, int col,
-+                                       int tile_element_width) const;
-+
-+  template <typename T>
-+  absl::StatusOr<T> GetElem(int tile, int row, int col,
-+                            int tile_element_width) const {
-+    T value;
-+    auto span = tile_buffer_->Get<uint8_t>();
-+    absl::StatusOr<int> offset =
-+        GetPunningOffset(tile, row, col, tile_element_width);
-+    if (!offset.ok()) return offset.status();
-+    std::memcpy(&value, &span[*offset], sizeof(T));
-+    return value;
-+  }
-+
-+  template <typename T>
-+  absl::Status SetElem(int tile, int row, int col, int tile_element_width,
-+                       T value) {
-+    auto span = tile_buffer_->Get<uint8_t>();
-+    absl::StatusOr<int> offset =
-+        GetPunningOffset(tile, row, col, tile_element_width);
-+    if (!offset.ok()) return offset.status();
-+    std::memcpy(&span[*offset], &value, sizeof(T));
-+    return absl::OkStatus();
-+  }
-+
-+  uint32_t mtype() const { return mtype_; }
-+  void set_mtype(uint32_t value) { mtype_ = value; }
-+  void ResetMtype() { mtype_ = 0; }
-+
-+  bool IsValidTile(int tile, int tew_bits) const;
-+  int MaskTssTile(int tile, int tile_element_width) const;
-+
-+  int mtwiden() const {
-+    return (mtype_ >> kCheriotMtypeMtwidenShift) & kCheriotMtypeMtwidenMask;
-+  }
-+  int twiden() const { return mtwiden() == 0 ? 0 : (1 << (mtwiden() - 1)); }
-+  bool configured() const { return mtwiden() != 0; }
-+  int tile_k() const {
-+    return (mtype_ >> kCheriotMtypeTkShift) & kCheriotMtypeTkMask;
-+  }
-+  int tile_m() const {
-+    return (mtype_ >> kCheriotMtypeTmShift) & kCheriotMtypeTmMask;
-+  }
-+
-+  void set_tile_k(int value) {
-+    set_field(kCheriotMtypeTkShift, kCheriotMtypeTkMask, value);
-+  }
-+  void set_tile_m(int value) {
-+    set_field(kCheriotMtypeTmShift, kCheriotMtypeTmMask, value);
-+  }
-+
-+  int sew_bytes() const;
-+  int sew_bits() const { return sew_bytes() * 8; }
-+  int tile_element_width_bits() const { return sew_bits() * twiden(); }
-+  int effective_tile_edge(int tew_bits) const {
-+    return tew_bits < 64 ? tile_elements_ : tile_elements_ / 2;
-+  }
-+  int effective_tile_edge() const {
-+    return effective_tile_edge(tile_element_width_bits());
-+  }
-+
-+ private:
-+  CheriotZvtMatrixState(CheriotState* absl_nonnull state, int tile_elements);
-+
-+  void set_field(uint32_t shift, uint32_t mask, int value) {
-+    uint32_t v = mtype_;
-+    v &= ~(mask << shift);
-+    v |= (static_cast<uint32_t>(value) & mask) << shift;
-+    mtype_ = v;
-+  }
-+
-+  CheriotState* state_;
-+  int tile_elements_;
-+  SafeDataBuffer tile_buffer_;
-+  uint32_t mtype_ = 0;
-+  CheriotMtypeCsr mtype_csr_;
-+};
-+
-+// Recovers the CHERIoT ZVT matrix state via the mtype CSR (0xC23).
-+absl::StatusOr<CheriotZvtMatrixState*> GetCheriotMatrixState(
-+    const ::mpact::sim::generic::Instruction* inst);
-+
-+}  // namespace cheriot
-+}  // namespace sim
-+}  // namespace mpact
-+
-+#endif  // MPACT_CHERIOT_CHERIOT_ZVT_STATE_H_
 diff --git a/cheriot/riscv_cheriot_rvv_fp_zvt.bin_fmt b/cheriot/riscv_cheriot_rvv_fp_zvt.bin_fmt
 new file mode 100644
 index 0000000..7702e53
@@ -1408,10 +1027,10 @@ index 0000000..4c566eb
 +}
 diff --git a/cheriot/riscv_cheriot_zvt_instructions.cc b/cheriot/riscv_cheriot_zvt_instructions.cc
 new file mode 100644
-index 0000000..f5d4da8
+index 0000000..eb718d4
 --- /dev/null
 +++ b/cheriot/riscv_cheriot_zvt_instructions.cc
-@@ -0,0 +1,948 @@
+@@ -0,0 +1,986 @@
 +// Copyright 2026 Google LLC
 +//
 +// Licensed under the Apache License, Version 2.0 (the "License");
@@ -1429,7 +1048,6 @@ index 0000000..f5d4da8
 +#include "cheriot/riscv_cheriot_zvt_instructions.h"
 +
 +#include <algorithm>
-+#include <any>
 +#include <cmath>
 +#include <cstdint>
 +#include <cstring>
@@ -1458,7 +1076,6 @@ index 0000000..f5d4da8
 +using ::mpact::sim::generic::GetInstructionSource;
 +using ::mpact::sim::generic::Instruction;
 +using ::mpact::sim::generic::operator*;  // NOLINT(misc-unused-using-decls)
-+using ::mpact::sim::generic::RegisterBase;
 +using ::mpact::sim::riscv::RV32VectorDestinationOperand;
 +using ::mpact::sim::riscv::RV32VectorSourceOperand;
 +using ::mpact::sim::riscv::ScopedFPStatus;
@@ -1604,11 +1221,20 @@ index 0000000..f5d4da8
 +  const int max_k = CheriotZvtKmax(sew_bits);
 +  const int eve = vector_state->vector_register_byte_length() /
 +                  vector_state->selected_element_width();
++  if (eve <= 0) {
++    vector_state->SetVectorType(kVillBitMask);
++    matrix_state->ResetMtype();
++    return;
++  }
 +  const int ceil_ete_eve = (effective_tile_elements + eve - 1) / eve;
++  int pow2_ete_eve = 1;
++  while (pow2_ete_eve < ceil_ete_eve && pow2_ete_eve < 8) {
++    pow2_ete_eve <<= 1;
++  }
 +
 +  const int vlmul_max_k = 64 / max_k;
 +  const int vlmul_twiden = 64 / twiden;
-+  const int vlmul_ete_eve = 8 * ceil_ete_eve;
++  const int vlmul_ete_eve = 8 * pow2_ete_eve;
 +
 +  int target_vlmul_scaled =
 +      std::min({vlmul_max_k, vlmul_twiden, vlmul_ete_eve});
@@ -1794,8 +1420,12 @@ index 0000000..f5d4da8
 +    const bool signed_b = prep.vector_state->altfmt();
 +    const int elements_per_vector =
 +        prep.vector_state->vector_register_byte_length();
-+    auto* a = static_cast<RV32VectorSourceOperand*>(inst->Source(0));
-+    auto* b = static_cast<RV32VectorSourceOperand*>(inst->Source(1));
++    auto* a = dynamic_cast<RV32VectorSourceOperand*>(inst->Source(0));
++    auto* b = dynamic_cast<RV32VectorSourceOperand*>(inst->Source(1));
++    if (a == nullptr || b == nullptr) {
++      TrapIllegal(prep.state, inst);
++      return;
++    }
 +
 +    absl::Span<uint8_t> a_spans[8] = {};
 +    absl::Span<uint8_t> b_spans[8] = {};
@@ -2010,6 +1640,7 @@ index 0000000..f5d4da8
 +    return;
 +  }
 +
++  matrix_state->ClearTileBuffer();
 +  vector_state->clear_vstart();
 +  SetMatrixStateInitialAndVectorDirty(state);
 +}
@@ -2094,7 +1725,11 @@ index 0000000..f5d4da8
 +}  // namespace
 +
 +void CheriotZvtVtmvVt(const Instruction* inst) {
-+  auto* vd = static_cast<RV32VectorDestinationOperand*>(inst->Destination(0));
++  auto* vd = dynamic_cast<RV32VectorDestinationOperand*>(inst->Destination(0));
++  if (vd == nullptr) {
++    TrapIllegal(static_cast<CheriotState*>(inst->state()), inst);
++    return;
++  }
 +  const PreparedVtmv prep = PrepareVtmv(inst, /*tss_src_idx=*/0,
 +                                        /*reg_idx_src_idx=*/1, vd->size(),
 +                                        /*is_tile_write=*/false);
@@ -2125,7 +1760,11 @@ index 0000000..f5d4da8
 +}
 +
 +void CheriotZvtVtmvTv(const Instruction* inst) {
-+  auto* vs = static_cast<RV32VectorSourceOperand*>(inst->Source(0));
++  auto* vs = dynamic_cast<RV32VectorSourceOperand*>(inst->Source(0));
++  if (vs == nullptr) {
++    TrapIllegal(static_cast<CheriotState*>(inst->state()), inst);
++    return;
++  }
 +  const PreparedVtmv prep = PrepareVtmv(inst, /*tss_src_idx=*/1,
 +                                        /*reg_idx_src_idx=*/2, vs->size(),
 +                                        /*is_tile_write=*/true);
@@ -2234,6 +1873,19 @@ index 0000000..f5d4da8
 +    return access;
 +  }
 +
++  const uint64_t end_addr = access.start_addr + access.byte_len - 1;
++  if (access.start_addr < access.state->min_physical_address() ||
++      end_addr > access.state->max_physical_address()) {
++    access.state->Trap(
++        /*is_interrupt=*/false,
++        /*trap_value=*/access.start_addr < access.state->min_physical_address()
++            ? access.start_addr
++            : end_addr,
++        is_store ? *RV_EC::kStoreAccessFault : *RV_EC::kLoadAccessFault,
++        inst->address(), inst);
++    return access;
++  }
++
 +  access.should_transfer = true;
 +  return access;
 +}
@@ -2247,6 +1899,7 @@ index 0000000..f5d4da8
 +
 +  DataBuffer* db =
 +      access.state->db_factory()->Allocate<uint8_t>(access.byte_len);
++  std::memset(db->raw_ptr(), 0, access.byte_len);
 +  access.state->LoadMemory(inst, access.start_addr, db, nullptr, nullptr);
 +  if (access.state->branch()) {
 +    db->DecRef();
@@ -2314,8 +1967,12 @@ index 0000000..f5d4da8
 +  if (prep.tile_m > 0 && prep.tile_n > 0 && prep.tile_k > 0) {
 +    const int elements_per_vector =
 +        prep.vector_state->vector_register_byte_length() / 4;
-+    auto* a = static_cast<RV32VectorSourceOperand*>(inst->Source(0));
-+    auto* b = static_cast<RV32VectorSourceOperand*>(inst->Source(1));
++    auto* a = dynamic_cast<RV32VectorSourceOperand*>(inst->Source(0));
++    auto* b = dynamic_cast<RV32VectorSourceOperand*>(inst->Source(1));
++    if (a == nullptr || b == nullptr) {
++      TrapIllegal(prep.state, inst);
++      return;
++    }
 +
 +    absl::Span<uint8_t> a_spans[8] = {};
 +    absl::Span<uint8_t> b_spans[8] = {};
@@ -2339,8 +1996,8 @@ index 0000000..f5d4da8
 +          for (int kk = 0; kk < prep.tile_k; ++kk) {
 +            const float a_val = read_fp32(a, a_spans, kk, mm);
 +            const float b_val = read_fp32(b, b_spans, kk, nn);
-+            // Non-FMA FP32 per Zvt v0.4 & VmTile.v: rounded product then
-+            // rounded accumulate.
++            // Non-FMA FP32 per Zvt v0.4: rounded product then rounded
++            // accumulate.
 +            const float prod = a_val * b_val;
 +            acc = acc + prod;
 +            if (std::isnan(acc)) {
@@ -2426,10 +2083,10 @@ index 0000000..e8c1d8a
 +
 +#endif  // MPACT_CHERIOT_RISCV_CHERIOT_ZVT_INSTRUCTIONS_H_
 diff --git a/cheriot/test/BUILD b/cheriot/test/BUILD
-index d0c69cc..67362c1 100644
+index 56c4efc..81e684a 100644
 --- a/cheriot/test/BUILD
 +++ b/cheriot/test/BUILD
-@@ -289,6 +289,36 @@ cc_test(
+@@ -307,6 +307,36 @@ cc_test(
      ],
  )
  
@@ -2468,10 +2125,10 @@ index d0c69cc..67362c1 100644
      size = "small",
 diff --git a/cheriot/test/cheriot_zvt_test.cc b/cheriot/test/cheriot_zvt_test.cc
 new file mode 100644
-index 0000000..1e79252
+index 0000000..52b70af
 --- /dev/null
 +++ b/cheriot/test/cheriot_zvt_test.cc
-@@ -0,0 +1,1200 @@
+@@ -0,0 +1,1229 @@
 +// Copyright 2026 Google LLC
 +//
 +// Licensed under the Apache License, Version 2.0 (the "License");
@@ -2490,6 +2147,7 @@ index 0000000..1e79252
 +#include <cstring>
 +#include <memory>
 +#include <string>
++#include <utility>
 +#include <vector>
 +
 +#include "absl/base/casts.h"
@@ -2531,7 +2189,7 @@ index 0000000..1e79252
 +constexpr uint64_t kCodeAddr = 0x1000;
 +constexpr uint32_t kDataAddr = 0x20000;
 +
-+// ZVT v0.4 encoding helpers matching RISCVInstrInfoZvt.td.
++// ZVT v0.4 instruction encoding helpers.
 +constexpr uint32_t EncodeR(uint32_t func7, uint32_t rs2, uint32_t rs1,
 +                           uint32_t func3, uint32_t rd, uint32_t opcode) {
 +  return (func7 << 25) | (rs2 << 20) | (rs1 << 15) | (func3 << 12) | (rd << 7) |
@@ -3157,61 +2815,6 @@ index 0000000..1e79252
 +  }
 +}
 +
-+TEST_F(CheriotZvtTest, VmTilePunningParityAndBijectivity) {
-+  for (int te : {32, 16}) {
-+    auto mem = std::make_unique<TaggedFlatDemandMemory>(8);
-+    CheriotState st("punning", mem.get(), nullptr);
-+    auto m_or = CheriotZvtMatrixState::Create(&st, te);
-+    ASSERT_TRUE(m_or.ok());
-+    auto& m = *m_or;
-+
-+    for (int tew : {8, 16, 32, 64}) {
-+      const int ete = (tew < 64) ? te : (te / 2);
-+      const int bytes = tew / 8;
-+      std::vector<bool> seen(m->tile_buffer_bytes(), false);
-+      const int tile_step = (tew == 8) ? 1 : (tew == 32 ? 4 : 2);
-+      for (int tile = 0; tile < 16; tile += tile_step) {
-+        for (int row = 0; row < ete; ++row) {
-+          for (int col = 0; col < ete; ++col) {
-+            auto off_or = m->GetPunningOffset(tile, row, col, tew);
-+            ASSERT_TRUE(off_or.ok());
-+            const int off = *off_or;
-+            // Compare directly against VectorMatrix VmTile.v `tileOff`.
-+            const int major = ((row / 2) % (te / 4)) * (te / 4) + (col / 4);
-+            int expected = 0;
-+            if (tew == 8) {
-+              expected = tile * te * te + major * 16 +
-+                         (2 * (row / (te / 2)) + (row % 2)) * 4 + (col % 4);
-+            } else if (tew == 16) {
-+              expected = ((tile & 14) + (row / (te / 2))) * te * te +
-+                         major * 16 + (row % 2) * 4 + (col % 2) * 2 +
-+                         ((col / 2) % 2) * 8;
-+            } else if (tew == 32) {
-+              expected =
-+                  ((tile & 12) + 2 * (row / (te / 2)) + ((col / 2) % 2)) * te *
-+                      te +
-+                  major * 16 + (row % 2) * 8 + (col % 2) * 4;
-+            } else {
-+              expected = ((tile & 14) + (row / (te / 4))) * te * te +
-+                         ((row % (te / 4)) * (te / 4) + (col / 2)) * 16 +
-+                         (col % 2) * 8;
-+            }
-+            EXPECT_EQ(off, expected) << "te=" << te << " tew=" << tew;
-+            for (int b = 0; b < bytes; ++b) {
-+              ASSERT_LT(off + b, m->tile_buffer_bytes());
-+              EXPECT_FALSE(seen[off + b]) << "duplicate byte at " << off + b;
-+              seen[off + b] = true;
-+            }
-+          }
-+        }
-+      }
-+      for (bool b : seen) {
-+        EXPECT_TRUE(b);
-+      }
-+    }
-+  }
-+}
-+
 +TEST_F(CheriotZvtTest, VtmvAndVtleLeaveTailElementsUndisturbed) {
 +  // SEW=32, TWIDEN=1 -> TEW=32, vta=1, vma=1.
 +  ExecWord(EncodeMsetMtypei(1, 2, 0));
@@ -3669,6 +3272,89 @@ index 0000000..1e79252
 +  ExecWord(EncodeCsr(kCheriotMtypeCsrIndex, 0, 0b010, 10));
 +  EXPECT_EQ(trap_count_, 1);
 +  EXPECT_EQ(trap_ec_, *RV_EC::kIllegalInstruction);
++}
++
++TEST_F(CheriotZvtTest, VtleVtseMultiBytePhysicalAddressFaultAndVtDiscardZero) {
++  ExecWord(EncodeMsetMtypei(1, 2, 0));  // SEW=32, TWIDEN=1 (TEW=32)
++  SetRegInt(11, 4);
++  ExecWord(EncodeMsetTn(10, 11));
++  ExecWord(EncodeMsetTm(10, 11));
++  SetRegInt(11, MakeTss(0, 0, 0));
++
++  constexpr uint32_t kSentinel = 0xCAFE'1234U;
++  ASSERT_TRUE(matrix_state_->SetElem<uint32_t>(0, 0, 0, 32, kSentinel).ok());
++
++  // Set max_physical_address so start_addr is valid but the 16-byte transfer
++  // crosses max_physical_address by 8 bytes.
++  const uint64_t orig_max = state_->max_physical_address();
++  state_->set_max_physical_address(kDataAddr + 7);
++  SetRegTaggedCap(10, kDataAddr, 32, kDataAddr,
++                  PB::kPermitLoad | PB::kPermitStore);
++
++  ResetTrap();
++  vector_state_->set_vstart(0);
++  ExecWord(EncodeVtle(2, 11, 10));  // vtle32
++  EXPECT_EQ(trap_count_, 1);
++  EXPECT_EQ(trap_ec_, *RV_EC::kLoadAccessFault);
++  EXPECT_EQ(trap_value_, kDataAddr + 15);
++  // Tile must remain unchanged (no recycled DataBuffer bytes copied).
++  auto tile_after_vtle = matrix_state_->GetElem<uint32_t>(0, 0, 0, 32);
++  ASSERT_TRUE(tile_after_vtle.ok());
++  EXPECT_EQ(*tile_after_vtle, kSentinel);
++
++  ResetTrap();
++  vector_state_->set_vstart(1);
++  ExecWord(EncodeVtse(2, 11, 10));  // vtse32
++  EXPECT_EQ(trap_count_, 1);
++  EXPECT_EQ(trap_ec_, *RV_EC::kStoreAccessFault);
++  EXPECT_EQ(trap_value_, kDataAddr + 15);
++  EXPECT_EQ(vector_state_->vstart(), 1);
++  state_->set_max_physical_address(orig_max);
++
++  // vtdiscard zeroes residual tile buffer data.
++  ResetTrap();
++  ExecWord(EncodeVtDiscard());
++  EXPECT_EQ(trap_count_, 0);
++  auto tile_after_discard = matrix_state_->GetElem<uint32_t>(0, 0, 0, 32);
++  ASSERT_TRUE(tile_after_discard.ok());
++  EXPECT_EQ(*tile_after_discard, 0U);
++}
++
++TEST_F(CheriotZvtTest, DecodeWithoutVectorStateAndOpcodeNameBoundsAreSafe) {
++  EXPECT_STREQ(decoder_->GetOpcodeName(-1), "");
++  EXPECT_STREQ(decoder_->GetOpcodeName(decoder_->GetNumOpcodes()), "");
++
++  auto mem = std::make_unique<TaggedFlatDemandMemory>(8);
++  CheriotState bare_state("bare", mem.get(), nullptr);
++  int bare_traps = 0;
++  uint64_t bare_ec = 0;
++  bare_state.set_on_trap(
++      [&](bool, uint64_t, uint64_t ec, uint64_t, const Instruction*) {
++        ++bare_traps;
++        bare_ec = ec;
++        return true;
++      });
++  CheriotRVVFPZvtDecoder bare_decoder(&bare_state, mem.get());
++
++  auto* db = bare_state.db_factory()->Allocate<uint32_t>(2);
++  db->Set<uint32_t>(0, EncodeVtmvVt(0, 11));
++  db->Set<uint32_t>(1, EncodeVtmvTv(11, 0));
++  mem->Store(kCodeAddr, db);
++  db->DecRef();
++
++  Instruction* vt = bare_decoder.DecodeInstruction(kCodeAddr);
++  ASSERT_NE(vt, nullptr);
++  vt->Execute(nullptr);
++  vt->DecRef();
++  EXPECT_EQ(bare_traps, 1);
++  EXPECT_EQ(bare_ec, *RV_EC::kIllegalInstruction);
++
++  Instruction* tv = bare_decoder.DecodeInstruction(kCodeAddr + 4);
++  ASSERT_NE(tv, nullptr);
++  tv->Execute(nullptr);
++  tv->DecRef();
++  EXPECT_EQ(bare_traps, 2);
++  EXPECT_EQ(bare_ec, *RV_EC::kIllegalInstruction);
 +}
 +
 +}  // namespace

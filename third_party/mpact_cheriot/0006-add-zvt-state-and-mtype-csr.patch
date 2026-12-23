@@ -1,0 +1,913 @@
+diff --git a/cheriot/BUILD b/cheriot/BUILD
+index 3be4e9e..b81f428 100644
+--- a/cheriot/BUILD
++++ b/cheriot/BUILD
+@@ -323,6 +323,29 @@ cc_library(
+     ],
+ )
+ 
++cc_library(
++    name = "cheriot_zvt_state",
++    srcs = [
++        "cheriot_zvt_state.cc",
++    ],
++    hdrs = [
++        "cheriot_zvt_state.h",
++    ],
++    tags = ["not_run:arm"],
++    deps = [
++        ":cheriot_state",
++        ":cheriot_vector_state",
++        "@abseil-cpp//absl/memory",
++        "@abseil-cpp//absl/status",
++        "@abseil-cpp//absl/status:statusor",
++        "@abseil-cpp//absl/strings",
++        "@mpact-riscv//riscv:riscv_state",
++        "@mpact-sim//mpact/sim/generic:core",
++        "@mpact-sim//mpact/sim/generic:instruction",
++        "@mpact-sim//mpact/sim/generic:type_helpers",
++    ],
++)
++
+ cc_library(
+     name = "instruction_helpers",
+     hdrs = [
+diff --git a/cheriot/cheriot_zvt_state.cc b/cheriot/cheriot_zvt_state.cc
+new file mode 100644
+index 0000000..00b5d0f
+--- /dev/null
++++ b/cheriot/cheriot_zvt_state.cc
+@@ -0,0 +1,230 @@
++// Copyright 2026 Google LLC
++//
++// Licensed under the Apache License, Version 2.0 (the "License");
++// you may not use this file except in compliance with the License.
++// You may obtain a copy of the License at
++//
++//     http://www.apache.org/licenses/LICENSE-2.0
++//
++// Unless required by applicable law or agreed to in writing, software
++// distributed under the License is distributed on an "AS IS" BASIS,
++// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++// See the License for the specific language governing permissions and
++// limitations under the License.
++
++#include "cheriot/cheriot_zvt_state.h"
++
++#include <cstddef>
++#include <cstdint>
++#include <cstring>
++#include <memory>
++
++#include "absl/memory/memory.h"
++#include "absl/status/status.h"
++#include "absl/status/statusor.h"
++#include "absl/strings/str_cat.h"
++#include "cheriot/cheriot_state.h"
++#include "cheriot/cheriot_vector_state.h"
++#include "mpact/sim/generic/instruction.h"
++#include "mpact/sim/generic/type_helpers.h"
++#include "riscv/riscv_state.h"
++
++namespace mpact {
++namespace sim {
++namespace cheriot {
++
++using ::mpact::sim::generic::operator*;  // NOLINT(misc-unused-using-decls)
++using RV_EC = ::mpact::sim::riscv::ExceptionCode;
++
++namespace {
++
++int GetTileAlignment(int tile_element_width_bits) {
++  switch (tile_element_width_bits) {
++    case 8:
++      return 1;
++    case 16:
++      return 2;
++    case 32:
++      return 4;
++    case 64:
++      return 2;
++    default:
++      return 0;
++  }
++}
++
++}  // namespace
++
++// CheckCsrPermission in riscv_cheriot_zicsr_instructions.cc is the
++// authoritative trap site with instruction PC/object; these checks guard direct
++// CSR interface accesses.
++uint32_t CheriotMtypeCsr::AsUint32() {
++  auto* state = matrix_state_->cheriot_state();
++  if (state->mstatus()->vs() == 0) {
++    state->Trap(/*is_interrupt=*/false, 0, *RV_EC::kIllegalInstruction, 0,
++                nullptr);
++    return 0;
++  }
++  return matrix_state_->mtype();
++}
++
++uint64_t CheriotMtypeCsr::AsUint64() { return AsUint32(); }
++
++uint32_t CheriotMtypeCsr::GetUint32() { return matrix_state_->mtype(); }
++
++uint64_t CheriotMtypeCsr::GetUint64() { return matrix_state_->mtype(); }
++
++void CheriotMtypeCsr::Set(uint32_t value) { matrix_state_->set_mtype(value); }
++
++void CheriotMtypeCsr::Set(uint64_t value) {
++  matrix_state_->set_mtype(static_cast<uint32_t>(value));
++}
++
++void CheriotMtypeCsr::Write(uint32_t /*value*/) {
++  matrix_state_->cheriot_state()->Trap(
++      /*is_interrupt=*/false, 0, *RV_EC::kIllegalInstruction, 0, nullptr);
++}
++
++void CheriotMtypeCsr::Write(uint64_t /*value*/) {
++  matrix_state_->cheriot_state()->Trap(
++      /*is_interrupt=*/false, 0, *RV_EC::kIllegalInstruction, 0, nullptr);
++}
++
++void CheriotMtypeCsr::Reset() { matrix_state_->ResetMtype(); }
++
++absl::StatusOr<std::unique_ptr<CheriotZvtMatrixState>>
++CheriotZvtMatrixState::Create(CheriotState* state, int tile_elements) {
++  if (state == nullptr) {
++    return absl::InvalidArgumentError("CheriotState must not be null");
++  }
++  if (tile_elements < 4 || tile_elements > kCheriotZvtMaxTe) {
++    return absl::InvalidArgumentError(
++        absl::StrCat("Tile element count must be in [4, ", kCheriotZvtMaxTe,
++                     "]: ", tile_elements));
++  }
++  if ((tile_elements & (tile_elements - 1)) != 0) {
++    return absl::InvalidArgumentError(
++        absl::StrCat("TE must be a power of two: ", tile_elements));
++  }
++  if (state->csr_set()->GetCsr(kCheriotMtypeCsrIndex).ok()) {
++    return absl::AlreadyExistsError("mtype CSR (0xC23) is already registered");
++  }
++  auto matrix =
++      absl::WrapUnique(new CheriotZvtMatrixState(state, tile_elements));
++  if (matrix->tile_buffer_ == nullptr) {
++    return absl::ResourceExhaustedError("Failed to allocate ZVT tile buffer");
++  }
++  auto status = state->csr_set()->AddCsr(&matrix->mtype_csr_);
++  if (!status.ok()) return status;
++  matrix->csr_registered_ = true;
++  return matrix;
++}
++
++CheriotZvtMatrixState::CheriotZvtMatrixState(CheriotState* state,
++                                             int tile_elements)
++    : state_(state), tile_elements_(tile_elements), mtype_csr_(this, state) {
++  const size_t te = static_cast<size_t>(tile_elements);
++  tile_buffer_.reset(state_->db_factory()->Allocate<uint8_t>(16 * te * te));
++  if (tile_buffer_ != nullptr) {
++    ClearTileBuffer();
++  }
++}
++
++CheriotZvtMatrixState::~CheriotZvtMatrixState() {
++  if (csr_registered_) {
++    auto csr = state_->csr_set()->GetCsr(kCheriotMtypeCsrIndex);
++    if (csr.ok() && *csr == &mtype_csr_) {
++      state_->csr_set()->RemoveCsr(kCheriotMtypeCsrIndex).IgnoreError();
++    }
++  }
++}
++
++void CheriotZvtMatrixState::ClearTileBuffer() {
++  auto span = tile_buffer_->Get<uint8_t>();
++  std::memset(span.data(), 0, span.size());
++}
++
++int CheriotZvtMatrixState::sew_bytes() const {
++  auto* rv_vector = state_->rv_vector();
++  return rv_vector == nullptr ? 1 : rv_vector->selected_element_width();
++}
++
++// Zvt v0.4 tile-punning byte offset across TEW = 8/16/32/64.
++absl::StatusOr<int> CheriotZvtMatrixState::GetPunningOffset(
++    int tile, int row, int col, int tile_element_width) const {
++  if (!IsValidTile(tile, tile_element_width)) {
++    return absl::InvalidArgumentError(absl::StrCat(
++        "Invalid or unaligned tile=", tile, " for tew=", tile_element_width));
++  }
++  const int te = tile_elements_;
++  const int ete = effective_tile_edge(tile_element_width);
++  if (row < 0 || row >= ete || col < 0 || col >= ete) {
++    return absl::InvalidArgumentError(
++        absl::StrCat("Out-of-range tile coordinates: tile=", tile, " row=", row,
++                     " col=", col, " tew=", tile_element_width));
++  }
++  const int major = ((row / 2) % (te / 4)) * (te / 4) + (col / 4);
++  int ptile = 0;
++  int major_offset = major;
++  int minor_offset = 0;
++  switch (tile_element_width) {
++    case 8: {
++      ptile = tile;
++      minor_offset = (2 * (row / (te / 2)) + (row % 2)) * 4 + (col % 4);
++      break;
++    }
++    case 16: {
++      ptile = (tile & 14) + (row / (te / 2));
++      minor_offset = (row % 2) * 4 + (col % 2) * 2 + ((col / 2) % 2) * 8;
++      break;
++    }
++    case 32: {
++      ptile = (tile & 12) + 2 * (row / (te / 2)) + ((col / 2) % 2);
++      minor_offset = (row % 2) * 8 + (col % 2) * 4;
++      break;
++    }
++    case 64: {
++      ptile = (tile & 14) + (row / (te / 4));
++      major_offset = (row % (te / 4)) * (te / 4) + (col / 2);
++      minor_offset = (col % 2) * 8;
++      break;
++    }
++    default:
++      return absl::InvalidArgumentError(
++          absl::StrCat("Invalid tile element width: ", tile_element_width));
++  }
++  return (ptile * te * te) + (major_offset * 16) + minor_offset;
++}
++
++bool CheriotZvtMatrixState::IsValidTile(int tile, int tew_bits) const {
++  const int align = GetTileAlignment(tew_bits);
++  return align != 0 && tile >= 0 && tile < 16 && (tile % align) == 0;
++}
++
++int CheriotZvtMatrixState::MaskTssTile(int tile, int tile_element_width) const {
++  const int align = GetTileAlignment(tile_element_width);
++  if (align == 0) return -1;
++  return tile & ~(align - 1);
++}
++
++absl::StatusOr<CheriotZvtMatrixState*> GetCheriotMatrixState(
++    const ::mpact::sim::generic::Instruction* inst) {
++  if (inst == nullptr || inst->state() == nullptr) {
++    return absl::InvalidArgumentError("Instruction state must not be null");
++  }
++  auto* state = static_cast<CheriotState*>(inst->state());
++  if (state->csr_set() == nullptr) {
++    return absl::InternalError("CheriotState has no CSR set");
++  }
++  auto result = state->csr_set()->GetCsr(kCheriotMtypeCsrIndex);
++  if (!result.ok()) return result.status();
++  auto* mtype_csr = dynamic_cast<CheriotMtypeCsr*>(*result);
++  if (mtype_csr == nullptr) {
++    return absl::InternalError("CSR 0xC23 is not a CheriotMtypeCsr");
++  }
++  return mtype_csr->matrix_state();
++}
++
++}  // namespace cheriot
++}  // namespace sim
++}  // namespace mpact
+diff --git a/cheriot/cheriot_zvt_state.h b/cheriot/cheriot_zvt_state.h
+new file mode 100644
+index 0000000..1786eed
+--- /dev/null
++++ b/cheriot/cheriot_zvt_state.h
+@@ -0,0 +1,219 @@
++// Copyright 2026 Google LLC
++//
++// Licensed under the Apache License, Version 2.0 (the "License");
++// you may not use this file except in compliance with the License.
++// You may obtain a copy of the License at
++//
++//     http://www.apache.org/licenses/LICENSE-2.0
++//
++// Unless required by applicable law or agreed to in writing, software
++// distributed under the License is distributed on an "AS IS" BASIS,
++// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++// See the License for the specific language governing permissions and
++// limitations under the License.
++
++// Self-contained architectural state for the RISC-V Vector Matrix Extension
++// (Zvt v0.4) on CHERIoT.
++
++#ifndef MPACT_CHERIOT_CHERIOT_ZVT_STATE_H_
++#define MPACT_CHERIOT_CHERIOT_ZVT_STATE_H_
++
++#include <cstddef>
++#include <cstdint>
++#include <cstring>
++#include <memory>
++
++#include "absl/status/status.h"
++#include "absl/status/statusor.h"
++#include "cheriot/cheriot_state.h"
++#include "mpact/sim/generic/data_buffer.h"
++#include "mpact/sim/generic/instruction.h"
++#include "riscv/riscv_csr.h"
++
++namespace mpact {
++namespace sim {
++namespace cheriot {
++
++// mtype CSR address (unprivileged, read-only). Zvt v0.4 spec 15.1.1.2.
++inline constexpr uint64_t kCheriotMtypeCsrIndex = 0xC23;
++
++// mtype CSR bit layout:
++//   [1:0]   mtwiden (0 => unconfigured; otherwise TWIDEN = 1 << (mtwiden - 1))
++//   [7:5]   tk      (0..KMAX)
++//   [23:10] tm      (0..TE)
++inline constexpr uint32_t kCheriotMtypeMtwidenShift = 0;
++inline constexpr uint32_t kCheriotMtypeMtwidenMask = 0x3U;
++inline constexpr uint32_t kCheriotMtypeTkShift = 5;
++inline constexpr uint32_t kCheriotMtypeTkMask = 0x7U;
++inline constexpr uint32_t kCheriotMtypeTmShift = 10;
++inline constexpr uint32_t kCheriotMtypeTmMask = 0x3FFFU;
++
++// Default tile-edge dimension (TE = VLEN / 8 = 32 for VLEN = 256).
++inline constexpr int kCheriotZvtDefaultTe = 32;
++// Maximum power-of-two tile-edge dimension fitting in 14-bit mtype.tm.
++inline constexpr int kCheriotZvtMaxTe = 8192;
++
++class CheriotZvtMatrixState;
++
++// Read-only `mtype` CSR backed by CheriotZvtMatrixState.
++class CheriotMtypeCsr : public ::mpact::sim::riscv::RiscVSimpleCsr<uint32_t> {
++ public:
++  CheriotMtypeCsr(CheriotZvtMatrixState* matrix_state, CheriotState* state)
++      : ::mpact::sim::riscv::RiscVSimpleCsr<uint32_t>(
++            "mtype", kCheriotMtypeCsrIndex, /*read_mask=*/0xFFFF'FFFFu,
++            /*write_mask=*/0x0u, state),
++        matrix_state_(matrix_state) {}
++
++  uint32_t AsUint32() override;
++  uint64_t AsUint64() override;
++  uint32_t GetUint32() override;
++  uint64_t GetUint64() override;
++  void Set(uint32_t value) override;
++  void Set(uint64_t value) override;
++  void Write(uint32_t value) override;
++  void Write(uint64_t value) override;
++  void Reset() override;
++
++  CheriotZvtMatrixState* matrix_state() const { return matrix_state_; }
++
++ private:
++  CheriotZvtMatrixState* matrix_state_;
++};
++
++// Self-contained ZVT tile state (16 * TE * TE bytes) and mtype CSR owner.
++// Lifetime contract: CheriotZvtMatrixState holds a non-owning pointer to
++// CheriotState and unregisters mtype (0xC23) on destruction, so it must be
++// destroyed before the associated CheriotState.
++class CheriotZvtMatrixState {
++ public:
++  struct DataBufferDeleter {
++    void operator()(::mpact::sim::generic::DataBuffer* db) const {
++      if (db != nullptr) db->DecRef();
++    }
++  };
++  using SafeDataBuffer =
++      std::unique_ptr<::mpact::sim::generic::DataBuffer, DataBufferDeleter>;
++
++  // Creates matrix state and registers the mtype CSR (0xC23) on `state`.
++  // `state` must outlive the returned CheriotZvtMatrixState.
++  static absl::StatusOr<std::unique_ptr<CheriotZvtMatrixState>> Create(
++      CheriotState* state, int tile_elements = kCheriotZvtDefaultTe);
++
++  ~CheriotZvtMatrixState();
++
++  CheriotZvtMatrixState(const CheriotZvtMatrixState&) = delete;
++  CheriotZvtMatrixState& operator=(const CheriotZvtMatrixState&) = delete;
++
++  int tile_elements() const { return tile_elements_; }
++  int tile_buffer_bytes() const { return tile_buffer_->size<uint8_t>(); }
++  CheriotState* cheriot_state() const { return state_; }
++
++  // Byte offset into tile_buffer_ for (tile, row, col) at tile_element_width
++  // (8/16/32/64 bits) using the Zvt v0.4 tile-punning layout.
++  absl::StatusOr<int> GetPunningOffset(int tile, int row, int col,
++                                       int tile_element_width) const;
++
++  template <typename T>
++  absl::StatusOr<T> GetElem(int tile, int row, int col,
++                            int tile_element_width) const {
++    if (static_cast<int>(sizeof(T)) * 8 != tile_element_width) {
++      return absl::InvalidArgumentError(
++          "Element type size does not match tile element width");
++    }
++    T value;
++    auto span = tile_buffer_->Get<uint8_t>();
++    absl::StatusOr<int> offset =
++        GetPunningOffset(tile, row, col, tile_element_width);
++    if (!offset.ok()) return offset.status();
++    if (*offset < 0 || sizeof(T) > span.size() ||
++        static_cast<size_t>(*offset) > span.size() - sizeof(T)) {
++      return absl::OutOfRangeError("Tile element access out of bounds");
++    }
++    std::memcpy(&value, &span[*offset], sizeof(T));
++    return value;
++  }
++
++  template <typename T>
++  absl::Status SetElem(int tile, int row, int col, int tile_element_width,
++                       T value) {
++    if (static_cast<int>(sizeof(T)) * 8 != tile_element_width) {
++      return absl::InvalidArgumentError(
++          "Element type size does not match tile element width");
++    }
++    auto span = tile_buffer_->Get<uint8_t>();
++    absl::StatusOr<int> offset =
++        GetPunningOffset(tile, row, col, tile_element_width);
++    if (!offset.ok()) return offset.status();
++    if (*offset < 0 || sizeof(T) > span.size() ||
++        static_cast<size_t>(*offset) > span.size() - sizeof(T)) {
++      return absl::OutOfRangeError("Tile element access out of bounds");
++    }
++    std::memcpy(&span[*offset], &value, sizeof(T));
++    return absl::OkStatus();
++  }
++
++  void ClearTileBuffer();
++
++  uint32_t mtype() const { return mtype_; }
++  void set_mtype(uint32_t value) { mtype_ = value; }
++  void ResetMtype() { mtype_ = 0; }
++
++  bool IsValidTile(int tile, int tew_bits) const;
++  int MaskTssTile(int tile, int tile_element_width) const;
++
++  int mtwiden() const {
++    return (mtype_ >> kCheriotMtypeMtwidenShift) & kCheriotMtypeMtwidenMask;
++  }
++  int twiden() const { return mtwiden() == 0 ? 0 : (1 << (mtwiden() - 1)); }
++  bool configured() const { return mtwiden() != 0; }
++  int tile_k() const {
++    return (mtype_ >> kCheriotMtypeTkShift) & kCheriotMtypeTkMask;
++  }
++  int tile_m() const {
++    return (mtype_ >> kCheriotMtypeTmShift) & kCheriotMtypeTmMask;
++  }
++
++  void set_tile_k(int value) {
++    set_field(kCheriotMtypeTkShift, kCheriotMtypeTkMask, value);
++  }
++  void set_tile_m(int value) {
++    set_field(kCheriotMtypeTmShift, kCheriotMtypeTmMask, value);
++  }
++
++  int sew_bytes() const;
++  int sew_bits() const { return sew_bytes() * 8; }
++  int tile_element_width_bits() const { return sew_bits() * twiden(); }
++  int effective_tile_edge(int tew_bits) const {
++    return tew_bits < 64 ? tile_elements_ : tile_elements_ / 2;
++  }
++  int effective_tile_edge() const {
++    return effective_tile_edge(tile_element_width_bits());
++  }
++
++ private:
++  CheriotZvtMatrixState(CheriotState* state, int tile_elements);
++
++  void set_field(uint32_t shift, uint32_t mask, int value) {
++    uint32_t v = mtype_;
++    v &= ~(mask << shift);
++    v |= (static_cast<uint32_t>(value) & mask) << shift;
++    mtype_ = v;
++  }
++
++  CheriotState* state_;
++  int tile_elements_;
++  SafeDataBuffer tile_buffer_;
++  uint32_t mtype_ = 0;
++  CheriotMtypeCsr mtype_csr_;
++  bool csr_registered_ = false;
++};
++
++// Recovers the CHERIoT ZVT matrix state via the mtype CSR (0xC23).
++absl::StatusOr<CheriotZvtMatrixState*> GetCheriotMatrixState(
++    const ::mpact::sim::generic::Instruction* inst);
++
++}  // namespace cheriot
++}  // namespace sim
++}  // namespace mpact
++
++#endif  // MPACT_CHERIOT_CHERIOT_ZVT_STATE_H_
+diff --git a/cheriot/riscv_cheriot_vector_memory_instructions.cc b/cheriot/riscv_cheriot_vector_memory_instructions.cc
+index 0ba6486..6b6a2f6 100644
+--- a/cheriot/riscv_cheriot_vector_memory_instructions.cc
++++ b/cheriot/riscv_cheriot_vector_memory_instructions.cc
+@@ -178,6 +178,10 @@ void Vsetvl(bool rd_zero, bool rs1_zero, const Instruction* inst) {
+   auto* rv_state = static_cast<CheriotState*>(inst->state());
+   auto* rv_vector = rv_state->rv_vector();
+   rv_vector->clear_vstart();
++  // ZVT spec: vset* instructions clear mtype to 0 (unconfigured).
++  if (auto mtype = rv_state->csr_set()->GetCsr(0xC23); mtype.ok()) {
++    (*mtype)->Reset();
++  }
+   uint32_t vtype = GetInstructionSource<uint32_t>(inst, 1);
+   // Get previous vtype.
+   uint32_t prev_vtype = rv_vector->vtype();
+diff --git a/cheriot/riscv_cheriot_zicsr_instructions.cc b/cheriot/riscv_cheriot_zicsr_instructions.cc
+index 95b5ee2..9078bc5 100644
+--- a/cheriot/riscv_cheriot_zicsr_instructions.cc
++++ b/cheriot/riscv_cheriot_zicsr_instructions.cc
+@@ -95,6 +95,12 @@ bool CheckCsrPermission(int csr_index, Instruction* instruction,
+                 instruction->address(), instruction);
+     return false;
+   }
++  // ZVT mtype CSR (0xC23) requires mstatus.VS != Off.
++  if (csr_index == 0xC23 && state->mstatus()->vs() == 0) {
++    state->Trap(/*is_interrupt*/ false, 0, *RV_EC::kIllegalInstruction,
++                instruction->address(), instruction);
++    return false;
++  }
+   // Accesses to fflags, frm, and fcsr are all ok.
+   if ((csr_index >= *RiscVCheriotCsrEnum::kFFlags) &&
+       (csr_index <= *RiscVCheriotCsrEnum::kFCsr)) {
+diff --git a/cheriot/test/BUILD b/cheriot/test/BUILD
+index b06ca41..56c4efc 100644
+--- a/cheriot/test/BUILD
++++ b/cheriot/test/BUILD
+@@ -288,6 +288,25 @@ cc_test(
+     ],
+ )
+ 
++cc_test(
++    name = "cheriot_zvt_state_test",
++    size = "small",
++    srcs = ["cheriot_zvt_state_test.cc"],
++    tags = ["not_run:arm"],
++    deps = [
++        "//cheriot:cheriot_state",
++        "//cheriot:cheriot_vector_state",
++        "//cheriot:cheriot_zvt_state",
++        "//cheriot:riscv_cheriot_instructions",
++        "//cheriot:riscv_cheriot_vector",
++        "@com_google_googletest//:gtest_main",
++        "@mpact-riscv//riscv:riscv_state",
++        "@mpact-sim//mpact/sim/generic:core",
++        "@mpact-sim//mpact/sim/generic:instruction",
++        "@mpact-sim//mpact/sim/util/memory",
++    ],
++)
++
+ cc_test(
+     name = "cheriot_rvv_decoder_test",
+     size = "small",
+diff --git a/cheriot/test/cheriot_zvt_state_test.cc b/cheriot/test/cheriot_zvt_state_test.cc
+new file mode 100644
+index 0000000..d82fd57
+--- /dev/null
++++ b/cheriot/test/cheriot_zvt_state_test.cc
+@@ -0,0 +1,350 @@
++// Copyright 2026 Google LLC
++//
++// Licensed under the Apache License, Version 2.0 (the "License");
++// you may not use this file except in compliance with the License.
++// You may obtain a copy of the License at
++//
++//     http://www.apache.org/licenses/LICENSE-2.0
++//
++// Unless required by applicable law or agreed to in writing, software
++// distributed under the License is distributed on an "AS IS" BASIS,
++// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++// See the License for the specific language governing permissions and
++// limitations under the License.
++
++#include "cheriot/cheriot_zvt_state.h"
++
++#include <cstdint>
++#include <memory>
++#include <utility>
++#include <vector>
++
++#include "cheriot/cheriot_register.h"
++#include "cheriot/cheriot_state.h"
++#include "cheriot/cheriot_vector_state.h"
++#include "cheriot/riscv_cheriot_vector_memory_instructions.h"
++#include "cheriot/riscv_cheriot_zicsr_instructions.h"
++#include "googlemock/include/gmock/gmock.h"
++#include "mpact/sim/generic/immediate_operand.h"
++#include "mpact/sim/generic/instruction.h"
++#include "mpact/sim/util/memory/tagged_flat_demand_memory.h"
++#include "riscv/riscv_state.h"
++
++namespace {
++
++using ::mpact::sim::cheriot::CheriotRegister;
++using ::mpact::sim::cheriot::CheriotState;
++using ::mpact::sim::cheriot::CheriotVectorState;
++using ::mpact::sim::cheriot::CheriotZvtMatrixState;
++using ::mpact::sim::cheriot::GetCheriotMatrixState;
++using ::mpact::sim::cheriot::kCheriotMtypeCsrIndex;
++using ::mpact::sim::cheriot::RiscVZiCsrrNw;
++using ::mpact::sim::cheriot::RiscVZiCsrrw;
++using ::mpact::sim::cheriot::Vsetvl;
++using ::mpact::sim::generic::ImmediateOperand;
++using ::mpact::sim::generic::Instruction;
++using ::mpact::sim::util::TaggedFlatDemandMemory;
++using RV_EC = ::mpact::sim::riscv::ExceptionCode;
++
++class CheriotZvtStateTest : public testing::Test {
++ protected:
++  CheriotZvtStateTest()
++      : memory_(std::make_unique<TaggedFlatDemandMemory>(8)),
++        state_(std::make_unique<CheriotState>("test", memory_.get(), nullptr)),
++        vector_state_(std::make_unique<CheriotVectorState>(state_.get(), 32)) {
++    state_->set_on_trap([this](bool is_interrupt, uint64_t trap_value,
++                               uint64_t exception_code, uint64_t epc,
++                               const Instruction* inst) {
++      ++trap_count_;
++      trap_is_interrupt_ = is_interrupt;
++      trap_value_ = trap_value;
++      trap_ec_ = exception_code;
++      trap_epc_ = epc;
++      trap_inst_ = inst;
++      return true;
++    });
++  }
++
++  ~CheriotZvtStateTest() override {
++    state_->set_rv_vector(nullptr);
++    vector_state_.reset();
++    state_.reset();
++  }
++
++  void ResetTrap() {
++    trap_count_ = 0;
++    trap_is_interrupt_ = false;
++    trap_value_ = 0;
++    trap_ec_ = 0;
++    trap_epc_ = 0;
++    trap_inst_ = nullptr;
++    state_->set_branch(false);
++  }
++
++  std::unique_ptr<TaggedFlatDemandMemory> memory_;
++  std::unique_ptr<CheriotState> state_;
++  std::unique_ptr<CheriotVectorState> vector_state_;
++  int trap_count_ = 0;
++  bool trap_is_interrupt_ = false;
++  uint64_t trap_value_ = 0;
++  uint64_t trap_ec_ = 0;
++  uint64_t trap_epc_ = 0;
++  const Instruction* trap_inst_ = nullptr;
++};
++
++TEST_F(CheriotZvtStateTest, CreateValidationAndTeardown) {
++  EXPECT_FALSE(CheriotZvtMatrixState::Create(nullptr, 32).ok());
++  EXPECT_FALSE(CheriotZvtMatrixState::Create(state_.get(), 2).ok());
++  EXPECT_FALSE(CheriotZvtMatrixState::Create(state_.get(), 0).ok());
++  EXPECT_FALSE(CheriotZvtMatrixState::Create(state_.get(), 6).ok());
++  EXPECT_FALSE(CheriotZvtMatrixState::Create(state_.get(), 12).ok());
++  EXPECT_FALSE(CheriotZvtMatrixState::Create(state_.get(), 16384).ok());
++  EXPECT_FALSE(GetCheriotMatrixState(nullptr).ok());
++
++  {
++    auto matrix_or = CheriotZvtMatrixState::Create(state_.get(), 8);
++    ASSERT_TRUE(matrix_or.ok());
++    auto matrix = std::move(*matrix_or);
++    EXPECT_EQ(matrix->tile_elements(), 8);
++    EXPECT_EQ(matrix->tile_buffer_bytes(), 16 * 8 * 8);
++    EXPECT_EQ(matrix->mtype(), 0U);
++    EXPECT_FALSE(matrix->configured());
++    EXPECT_TRUE(state_->csr_set()->GetCsr(kCheriotMtypeCsrIndex).ok());
++
++    // Registering a second state on the same CheriotState fails because the
++    // mtype CSR is already registered.
++    EXPECT_FALSE(CheriotZvtMatrixState::Create(state_.get(), 8).ok());
++
++    Instruction inst(0x1000, state_.get());
++    auto recovered = GetCheriotMatrixState(&inst);
++    ASSERT_TRUE(recovered.ok());
++    EXPECT_EQ(*recovered, matrix.get());
++  }
++
++  // Destructor removes mtype from csr_set(), allowing re-creation.
++  EXPECT_FALSE(state_->csr_set()->GetCsr(kCheriotMtypeCsrIndex).ok());
++  auto recreated = CheriotZvtMatrixState::Create(state_.get(), 32);
++  ASSERT_TRUE(recreated.ok());
++  EXPECT_EQ((*recreated)->tile_buffer_bytes(), 16 * 32 * 32);
++}
++
++TEST_F(CheriotZvtStateTest, TilePunningIsBijectiveAcrossAllTews) {
++  constexpr int kTe = 8;
++  auto matrix_or = CheriotZvtMatrixState::Create(state_.get(), kTe);
++  ASSERT_TRUE(matrix_or.ok());
++  auto matrix = std::move(*matrix_or);
++  const int total_bytes = matrix->tile_buffer_bytes();
++
++  struct TewConfig {
++    int tew;
++    int tile_step;
++    int elem_bytes;
++  };
++  constexpr TewConfig kConfigs[] = {
++      {8, 1, 1},
++      {16, 2, 2},
++      {32, 4, 4},
++      {64, 2, 8},
++  };
++
++  for (const auto& cfg : kConfigs) {
++    const int ete = matrix->effective_tile_edge(cfg.tew);
++    std::vector<int> byte_hits(total_bytes, 0);
++    for (int tile = 0; tile < 16; tile += cfg.tile_step) {
++      ASSERT_TRUE(matrix->IsValidTile(tile, cfg.tew));
++      for (int row = 0; row < ete; ++row) {
++        for (int col = 0; col < ete; ++col) {
++          auto off_or = matrix->GetPunningOffset(tile, row, col, cfg.tew);
++          ASSERT_TRUE(off_or.ok()) << "tew=" << cfg.tew << " tile=" << tile
++                                   << " r=" << row << " c=" << col;
++          const int off = *off_or;
++          EXPECT_EQ(off % cfg.elem_bytes, 0);
++          ASSERT_GE(off, 0);
++          ASSERT_LE(off + cfg.elem_bytes, total_bytes);
++          for (int b = 0; b < cfg.elem_bytes; ++b) {
++            ++byte_hits[off + b];
++          }
++        }
++      }
++    }
++    for (int i = 0; i < total_bytes; ++i) {
++      EXPECT_EQ(byte_hits[i], 1) << "tew=" << cfg.tew << " byte=" << i;
++    }
++  }
++
++  // Verify bounds, unaligned tiles, invalid TEW, and type-width checks.
++  EXPECT_FALSE(matrix->GetPunningOffset(-1, 0, 0, 8).ok());
++  EXPECT_FALSE(matrix->GetPunningOffset(16, 0, 0, 8).ok());
++  EXPECT_FALSE(matrix->GetPunningOffset(1, 0, 0, 16).ok());
++  EXPECT_FALSE(matrix->GetPunningOffset(2, 0, 0, 32).ok());
++  EXPECT_FALSE(matrix->GetPunningOffset(1, 0, 0, 64).ok());
++  EXPECT_FALSE(matrix->GetPunningOffset(0, -1, 0, 8).ok());
++  EXPECT_FALSE(matrix->GetPunningOffset(0, kTe, 0, 8).ok());
++  EXPECT_FALSE(matrix->GetPunningOffset(0, 0, kTe, 8).ok());
++  EXPECT_FALSE(matrix->GetPunningOffset(0, kTe / 2, 0, 64).ok());
++  EXPECT_FALSE(matrix->GetPunningOffset(0, 0, kTe / 2, 64).ok());
++  EXPECT_FALSE(matrix->GetPunningOffset(0, 0, 0, 128).ok());
++  EXPECT_FALSE(matrix->GetElem<uint64_t>(0, 0, 0, 8).ok());
++  EXPECT_FALSE(matrix->SetElem<uint16_t>(0, 0, 0, 32, 0).ok());
++
++  // Verify SetElem / GetElem round-trip and ClearTileBuffer.
++  ASSERT_TRUE(matrix->SetElem<uint32_t>(4, 3, 5, 32, 0x1234'5678U).ok());
++  auto read_back = matrix->GetElem<uint32_t>(4, 3, 5, 32);
++  ASSERT_TRUE(read_back.ok());
++  EXPECT_EQ(*read_back, 0x1234'5678U);
++  matrix->ClearTileBuffer();
++  auto cleared = matrix->GetElem<uint32_t>(4, 3, 5, 32);
++  ASSERT_TRUE(cleared.ok());
++  EXPECT_EQ(*cleared, 0U);
++}
++
++TEST_F(CheriotZvtStateTest, TileAlignmentMaskingAndMtypeFields) {
++  auto matrix_or = CheriotZvtMatrixState::Create(state_.get(), 32);
++  ASSERT_TRUE(matrix_or.ok());
++  auto matrix = std::move(*matrix_or);
++
++  // TEW=8: every tile 0..15 is valid.
++  for (int t = 0; t < 16; ++t) {
++    EXPECT_TRUE(matrix->IsValidTile(t, 8));
++    EXPECT_EQ(matrix->MaskTssTile(t, 8), t);
++  }
++  // TEW=16 and TEW=64: even tiles only.
++  for (int tew : {16, 64}) {
++    for (int t = 0; t < 16; ++t) {
++      EXPECT_EQ(matrix->IsValidTile(t, tew), (t % 2) == 0);
++      EXPECT_EQ(matrix->MaskTssTile(t, tew), t & ~1);
++    }
++  }
++  // TEW=32: multiples of 4 only.
++  for (int t = 0; t < 16; ++t) {
++    EXPECT_EQ(matrix->IsValidTile(t, 32), (t % 4) == 0);
++    EXPECT_EQ(matrix->MaskTssTile(t, 32), t & ~3);
++  }
++  EXPECT_FALSE(matrix->IsValidTile(-1, 8));
++  EXPECT_FALSE(matrix->IsValidTile(16, 8));
++  // Invalid/unconfigured TEW must fail closed.
++  for (int bad_tew : {0, -8, 128}) {
++    EXPECT_FALSE(matrix->IsValidTile(0, bad_tew));
++    EXPECT_EQ(matrix->MaskTssTile(0, bad_tew), -1);
++  }
++
++  // mtype field accessors and SEW interaction.
++  vector_state_->SetVectorType(0b00'001'000);  // SEW=16, LMUL=1
++  EXPECT_EQ(matrix->sew_bytes(), 2);
++  EXPECT_EQ(matrix->sew_bits(), 16);
++  // mtwiden=2 -> twiden=2 -> TEW=32.
++  matrix->set_mtype(2);
++  matrix->set_tile_k(3);
++  matrix->set_tile_m(17);
++  EXPECT_TRUE(matrix->configured());
++  EXPECT_EQ(matrix->mtwiden(), 2);
++  EXPECT_EQ(matrix->twiden(), 2);
++  EXPECT_EQ(matrix->tile_k(), 3);
++  EXPECT_EQ(matrix->tile_m(), 17);
++  EXPECT_EQ(matrix->tile_element_width_bits(), 32);
++  EXPECT_EQ(matrix->effective_tile_edge(), 32);
++  // mtwiden=3 -> twiden=4 -> TEW=64 -> effective_tile_edge = TE / 2.
++  matrix->set_mtype(3);
++  EXPECT_EQ(matrix->tile_element_width_bits(), 64);
++  EXPECT_EQ(matrix->effective_tile_edge(), 16);
++
++  matrix->ResetMtype();
++  EXPECT_EQ(matrix->mtype(), 0U);
++  EXPECT_FALSE(matrix->configured());
++}
++
++TEST_F(CheriotZvtStateTest, MtypeCsrAccessEnforcesVsAndReadOnly) {
++  auto matrix_or = CheriotZvtMatrixState::Create(state_.get(), 32);
++  ASSERT_TRUE(matrix_or.ok());
++  auto matrix = std::move(*matrix_or);
++  matrix->set_mtype(2);
++  matrix->set_tile_k(2);
++  matrix->set_tile_m(9);
++  const uint32_t expected_mtype = matrix->mtype();
++
++  auto* x1 = state_->GetRegister<CheriotRegister>("x1").first;
++  auto* x3 = state_->GetRegister<CheriotRegister>("x3").first;
++  constexpr uint32_t kSentinel = 0xCAFE'BABEU;
++
++  // Reading mtype via csrr when mstatus.VS == 0 traps illegal instruction and
++  // leaves rd untouched.
++  state_->mstatus()->set_vs(0);
++  state_->mstatus()->Submit();
++  x3->data_buffer()->Set<uint32_t>(0, kSentinel);
++  {
++    Instruction inst(0x1000, state_.get());
++    inst.set_size(4);
++    inst.AppendSource(new ImmediateOperand<uint32_t>(kCheriotMtypeCsrIndex));
++    inst.AppendDestination(x3->CreateDestinationOperand(0));
++    inst.set_semantic_function(&RiscVZiCsrrNw);
++    inst.Execute(nullptr);
++  }
++  EXPECT_EQ(trap_count_, 1);
++  EXPECT_EQ(trap_ec_, static_cast<uint64_t>(RV_EC::kIllegalInstruction));
++  EXPECT_EQ(x3->data_buffer()->Get<uint32_t>(0), kSentinel);
++
++  // Reading mtype via csrr when mstatus.VS != 0 succeeds.
++  ResetTrap();
++  state_->mstatus()->set_vs(1);
++  state_->mstatus()->Submit();
++  {
++    Instruction inst(0x1004, state_.get());
++    inst.set_size(4);
++    inst.AppendSource(new ImmediateOperand<uint32_t>(kCheriotMtypeCsrIndex));
++    inst.AppendDestination(x3->CreateDestinationOperand(0));
++    inst.set_semantic_function(&RiscVZiCsrrNw);
++    inst.Execute(nullptr);
++  }
++  EXPECT_EQ(trap_count_, 0);
++  EXPECT_EQ(x3->data_buffer()->Get<uint32_t>(0), expected_mtype);
++
++  // Writing mtype via csrrw traps illegal instruction even with VS != 0.
++  ResetTrap();
++  x1->data_buffer()->Set<uint32_t>(0, 0x1234U);
++  x3->data_buffer()->Set<uint32_t>(0, kSentinel);
++  {
++    Instruction inst(0x1008, state_.get());
++    inst.set_size(4);
++    inst.AppendSource(x1->CreateSourceOperand());
++    inst.AppendSource(new ImmediateOperand<uint32_t>(kCheriotMtypeCsrIndex));
++    inst.AppendDestination(x3->CreateDestinationOperand(0));
++    inst.set_semantic_function(&RiscVZiCsrrw);
++    inst.Execute(nullptr);
++  }
++  EXPECT_EQ(trap_count_, 1);
++  EXPECT_EQ(trap_ec_, static_cast<uint64_t>(RV_EC::kIllegalInstruction));
++  EXPECT_EQ(x3->data_buffer()->Get<uint32_t>(0), kSentinel);
++  EXPECT_EQ(matrix->mtype(), expected_mtype);
++
++  // Direct CSR GetUint32/GetUint64/Set stay synchronized with matrix_state_.
++  auto csr_or = state_->csr_set()->GetCsr(kCheriotMtypeCsrIndex);
++  ASSERT_TRUE(csr_or.ok());
++  EXPECT_EQ((*csr_or)->GetUint32(), expected_mtype);
++  EXPECT_EQ((*csr_or)->GetUint64(), expected_mtype);
++  (*csr_or)->Set(uint32_t{3});
++  EXPECT_EQ(matrix->mtype(), 3U);
++  EXPECT_EQ((*csr_or)->GetUint32(), 3U);
++}
++
++TEST_F(CheriotZvtStateTest, VsetvlResetsMtypeToUnconfigured) {
++  auto matrix_or = CheriotZvtMatrixState::Create(state_.get(), 32);
++  ASSERT_TRUE(matrix_or.ok());
++  auto matrix = std::move(*matrix_or);
++  matrix->set_mtype(2);
++  matrix->set_tile_k(4);
++  matrix->set_tile_m(16);
++  ASSERT_NE(matrix->mtype(), 0U);
++
++  auto* rd = state_->GetRegister<CheriotRegister>("x3").first;
++  Instruction inst(0x2000, state_.get());
++  inst.set_size(4);
++  inst.AppendSource(new ImmediateOperand<uint32_t>(8));             // avl
++  inst.AppendSource(new ImmediateOperand<uint32_t>(0b00'000'000));  // e8, m1
++  inst.AppendDestination(rd->CreateDestinationOperand(0));
++  Vsetvl(/*rd_zero=*/false, /*rs1_zero=*/false, &inst);
++
++  EXPECT_EQ(matrix->mtype(), 0U);
++  EXPECT_FALSE(matrix->configured());
++}
++
++}  // namespace

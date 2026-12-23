@@ -68,19 +68,24 @@ index 43704d7..76f298c 100644
    RiscVMIp* mip_ = nullptr;
    RiscVMIe* mie_ = nullptr;
 diff --git a/cheriot/cheriot_vector_state.cc b/cheriot/cheriot_vector_state.cc
-index f5fc5a4..6c9a1ee 100644
+index f5fc5a4..62a12f2 100644
 --- a/cheriot/cheriot_vector_state.cc
 +++ b/cheriot/cheriot_vector_state.cc
-@@ -169,16 +169,29 @@ CheriotVectorState::CheriotVectorState(CheriotState* state, int byte_length)
+@@ -169,16 +169,34 @@ CheriotVectorState::CheriotVectorState(CheriotState* state, int byte_length)
  void CheriotVectorState::SetVectorType(uint32_t vtype) {
    static const int lmul8_values[8] = {8, 16, 32, 64, 0, 1, 2, 4};
    static const int sew_values[8] = {8, 16, 32, 64, 0, 0, 0, 0};
 +  const int lmul8 = lmul8_values[vtype & 0b111];
 +  const int sew_bits = sew_values[(vtype >> 3) & 0b111];
-+  const bool invalid =
-+      ((vtype & ~0x1ffU) != 0) || (lmul8 == 0) || (sew_bits == 0);
++  const bool invalid = ((vtype & ~0x1ffU) != 0) || (lmul8 == 0) ||
++                       (sew_bits == 0) ||
++                       (vector_register_byte_length() * lmul8 < sew_bits);
 +  if (invalid) {
 +    set_vtype(0x8000'0000U);
++    set_vector_length_multiplier(0);
++    set_selected_element_width(0);
++    set_vector_tail_agnostic(false);
++    set_vector_mask_agnostic(false);
 +    max_vector_length_ = 0;
 +    vector_length_ = 0;
 +    set_vector_exception();
@@ -116,7 +121,7 @@ index a2898ea..5615a90 100644
      return vector_register_byte_length_;
    }
 diff --git a/cheriot/riscv_cheriot_instruction_helpers.h b/cheriot/riscv_cheriot_instruction_helpers.h
-index e943eab..77bf815 100644
+index 9d8f125..6e34451 100644
 --- a/cheriot/riscv_cheriot_instruction_helpers.h
 +++ b/cheriot/riscv_cheriot_instruction_helpers.h
 @@ -55,12 +55,49 @@ using ::mpact::sim::riscv::ScopedFPStatus;
@@ -252,7 +257,7 @@ index 8970e9e..74d56ec 100644
    vsse8  : VMem : mew == 0, mop == 0b10, width == 0b000, opcode == 0b010'0111;
    vsse16 : VMem : mew == 0, mop == 0b10, width == 0b101, opcode == 0b010'0111;
 diff --git a/cheriot/riscv_cheriot_vector_memory_instructions.cc b/cheriot/riscv_cheriot_vector_memory_instructions.cc
-index 0872b63..6b6a2f6 100644
+index 0872b63..0ba6486 100644
 --- a/cheriot/riscv_cheriot_vector_memory_instructions.cc
 +++ b/cheriot/riscv_cheriot_vector_memory_instructions.cc
 @@ -41,44 +41,6 @@ using ::mpact::sim::riscv::RV32VectorSourceOperand;
@@ -300,16 +305,12 @@ index 0872b63..6b6a2f6 100644
  static inline bool CheckCapBounds(const Instruction* instruction,
                                    uint64_t address, int el_width,
                                    CapReg* cap_reg, CheriotState* state) {
-@@ -215,13 +177,24 @@ absl::Status WriteBackSegmentLoadData(int vector_register_byte_length,
+@@ -215,13 +177,20 @@ absl::Status WriteBackSegmentLoadData(int vector_register_byte_length,
  void Vsetvl(bool rd_zero, bool rs1_zero, const Instruction* inst) {
    auto* rv_state = static_cast<CheriotState*>(inst->state());
    auto* rv_vector = rv_state->rv_vector();
 -  uint32_t vtype = GetInstructionSource<uint32_t>(inst, 1) & 0b1'1'111'111;
 +  rv_vector->clear_vstart();
-+  // ZVT spec: vset* instructions clear mtype to 0 (unconfigured).
-+  if (auto mtype = rv_state->csr_set()->GetCsr(0xC23); mtype.ok()) {
-+    (*mtype)->Reset();
-+  }
 +  uint32_t vtype = GetInstructionSource<uint32_t>(inst, 1);
    // Get previous vtype.
    uint32_t prev_vtype = rv_vector->vtype();
@@ -327,7 +328,7 @@ index 0872b63..6b6a2f6 100644
    uint32_t vl = new_max_length;
    if (rs1_zero && rd_zero) {  // If rs1 and rd are both zero.
 diff --git a/cheriot/riscv_cheriot_zicsr_instructions.cc b/cheriot/riscv_cheriot_zicsr_instructions.cc
-index 63d6948..9078bc5 100644
+index 63d6948..95b5ee2 100644
 --- a/cheriot/riscv_cheriot_zicsr_instructions.cc
 +++ b/cheriot/riscv_cheriot_zicsr_instructions.cc
 @@ -77,6 +77,12 @@ bool CheckCsrPermission(int csr_index, Instruction* instruction,
@@ -343,20 +344,7 @@ index 63d6948..9078bc5 100644
    // If the register isn't available in CHERIoT, throw an exception.
    if (required_mode == *PrivilegeMode::kSupervisor) {
      state->Trap(/*is_interrupt*/ false, 0, *RV_EC::kIllegalInstruction,
-@@ -89,6 +95,12 @@ bool CheckCsrPermission(int csr_index, Instruction* instruction,
-                 instruction->address(), instruction);
-     return false;
-   }
-+  // ZVT mtype CSR (0xC23) requires mstatus.VS != Off.
-+  if (csr_index == 0xC23 && state->mstatus()->vs() == 0) {
-+    state->Trap(/*is_interrupt*/ false, 0, *RV_EC::kIllegalInstruction,
-+                instruction->address(), instruction);
-+    return false;
-+  }
-   // Accesses to fflags, frm, and fcsr are all ok.
-   if ((csr_index >= *RiscVCheriotCsrEnum::kFFlags) &&
-       (csr_index <= *RiscVCheriotCsrEnum::kFCsr)) {
-@@ -139,6 +151,7 @@ static inline void RVZiCsrrw(Instruction* instruction) {
+@@ -139,6 +145,7 @@ static inline void RVZiCsrrw(Instruction* instruction) {
    auto* csr = result.value();
    // Update the register.
    auto csr_val = ReadCsr<T>(csr);
@@ -364,7 +352,7 @@ index 63d6948..9078bc5 100644
    WriteCapIntResult(instruction, 0, csr_val);
    // Write the new value to the csr.
    csr->Write(new_value);
-@@ -169,6 +182,7 @@ static inline void RVZiCsrrs(Instruction* instruction) {
+@@ -169,6 +176,7 @@ static inline void RVZiCsrrs(Instruction* instruction) {
    auto* csr = result.value();
    // Update the register.
    auto csr_val = ReadCsr<T>(csr);
@@ -372,7 +360,7 @@ index 63d6948..9078bc5 100644
    WriteCapIntResult(instruction, 0, csr_val);
    // Write the new value to the csr.
    csr->SetBits(new_value);
-@@ -199,6 +213,7 @@ static inline void RVZiCsrrc(Instruction* instruction) {
+@@ -199,6 +207,7 @@ static inline void RVZiCsrrc(Instruction* instruction) {
    auto* csr = result.value();
    // Write the current value of the CSR to the destination register.
    auto csr_val = ReadCsr<T>(csr);
@@ -380,7 +368,7 @@ index 63d6948..9078bc5 100644
    WriteCapIntResult(instruction, 0, csr_val);
    // Write the new value to the csr.
    csr->ClearBits(new_value);
-@@ -251,6 +266,7 @@ static inline void RVZiCsrrNw(Instruction* instruction) {
+@@ -251,6 +260,7 @@ static inline void RVZiCsrrNw(Instruction* instruction) {
    // Get the CSR object.
    auto* csr = result.value();
    auto csr_val = ReadCsr<T>(csr);
@@ -388,3 +376,212 @@ index 63d6948..9078bc5 100644
    WriteCapIntResult(instruction, 0, csr_val);
  }
  
+diff --git a/cheriot/test/cheriot_rvv_fp_decoder_test.cc b/cheriot/test/cheriot_rvv_fp_decoder_test.cc
+index e6fdbe6..a8af845 100644
+--- a/cheriot/test/cheriot_rvv_fp_decoder_test.cc
++++ b/cheriot/test/cheriot_rvv_fp_decoder_test.cc
+@@ -170,4 +170,53 @@ TEST(RiscvCheriotRvvFpDecoderTest, DecodesAllBf16AndHalfFpInstructions) {
+   state.set_rv_vector(nullptr);
+ }
+ 
++TEST(RiscvCheriotRvvFpDecoderTest, WholeRegisterLoadStoreRequiresMewZero) {
++  using OpcodeEnum = CheriotRVVFPDecoder::OpcodeEnum;
++  constexpr uint64_t kCodeAddr = 0x3000;
++  // vl1re64.v v1, (ca0): nf=0, mew=0, mop=00, vm=1, lumop=01000, rs1=10,
++  // width=111, vd=1, opcode=0000111.
++  constexpr uint32_t kVl1re64Mew0 = 0x02857087U;
++  constexpr uint32_t kVl1re64Mew1 = kVl1re64Mew0 | (1U << 28);
++  // vs8re64.v v8, (ca0): nf=7, mew=0, mop=00, vm=1, sumop=01000, rs1=10,
++  // width=111, vs3=8, opcode=0100111.
++  constexpr uint32_t kVs8re64Mew0 = 0xe2857427U;
++  constexpr uint32_t kVs8re64Mew1 = kVs8re64Mew0 | (1U << 28);
++
++  auto memory = std::make_unique<TaggedFlatDemandMemory>(8);
++  CheriotState state("test", memory.get(), nullptr);
++  CheriotVectorState vector_state(&state, 32);
++
++  auto* db = state.db_factory()->Allocate<uint32_t>(4);
++  db->Set<uint32_t>(0, kVl1re64Mew0);
++  db->Set<uint32_t>(1, kVl1re64Mew1);
++  db->Set<uint32_t>(2, kVs8re64Mew0);
++  db->Set<uint32_t>(3, kVs8re64Mew1);
++  memory->Store(kCodeAddr, db);
++  db->DecRef();
++
++  CheriotRVVFPDecoder decoder(&state, memory.get());
++
++  Instruction* vl_ok = decoder.DecodeInstruction(kCodeAddr);
++  ASSERT_NE(vl_ok, nullptr);
++  EXPECT_EQ(vl_ok->opcode(), static_cast<int>(OpcodeEnum::kVl1re64));
++  vl_ok->DecRef();
++
++  Instruction* vl_mew1 = decoder.DecodeInstruction(kCodeAddr + 4);
++  ASSERT_NE(vl_mew1, nullptr);
++  EXPECT_EQ(vl_mew1->opcode(), static_cast<int>(OpcodeEnum::kNone));
++  vl_mew1->DecRef();
++
++  Instruction* vs_ok = decoder.DecodeInstruction(kCodeAddr + 8);
++  ASSERT_NE(vs_ok, nullptr);
++  EXPECT_EQ(vs_ok->opcode(), static_cast<int>(OpcodeEnum::kVs8re64));
++  vs_ok->DecRef();
++
++  Instruction* vs_mew1 = decoder.DecodeInstruction(kCodeAddr + 12);
++  ASSERT_NE(vs_mew1, nullptr);
++  EXPECT_EQ(vs_mew1->opcode(), static_cast<int>(OpcodeEnum::kNone));
++  vs_mew1->DecRef();
++
++  state.set_rv_vector(nullptr);
++}
++
+ }  // namespace
+diff --git a/cheriot/test/cheriot_state_test.cc b/cheriot/test/cheriot_state_test.cc
+index b6bdeb9..4038be5 100644
+--- a/cheriot/test/cheriot_state_test.cc
++++ b/cheriot/test/cheriot_state_test.cc
+@@ -125,4 +125,47 @@ TEST(CheriotStateTest, Mshwm) {
+   delete mem;
+ }
+ 
++TEST(CheriotStateTest, MstatusVsMsAndDynamicSdRecomputation) {
++  TaggedFlatDemandMemory mem(8);
++  CheriotState state("test", &mem, nullptr);
++
++  // Set FS=1, VS=1, MS=1 -> SD must be 0.
++  state.mstatus()->Write(0x2000'2200U);
++  EXPECT_EQ(state.mstatus()->fs(), 1);
++  EXPECT_EQ(state.mstatus()->vs(), 1);
++  EXPECT_EQ(state.mstatus()->ms(), 1);
++  EXPECT_FALSE(state.mstatus()->sd());
++  EXPECT_EQ(state.mstatus()->AsUint32() & 0x8000'0000U, 0U);
++
++  // Direct software write to SD bit 31 is ignored when no field is Dirty.
++  state.mstatus()->Write(0xA000'2200U);
++  EXPECT_FALSE(state.mstatus()->sd());
++  EXPECT_EQ(state.mstatus()->AsUint32() & 0x8000'0000U, 0U);
++
++  // Setting MS = Dirty (3) sets SD (bit 31 on RV32).
++  state.mstatus()->set_ms(3);
++  state.mstatus()->Submit();
++  EXPECT_TRUE(state.mstatus()->sd());
++  EXPECT_NE(state.mstatus()->AsUint32() & 0x8000'0000U, 0U);
++
++  // Clearing MS back to Initial (1) clears SD when FS/VS/XS are not Dirty.
++  state.mstatus()->set_ms(1);
++  state.mstatus()->Submit();
++  EXPECT_FALSE(state.mstatus()->sd());
++  EXPECT_EQ(state.mstatus()->AsUint32() & 0x8000'0000U, 0U);
++
++  // Setting VS = Dirty (3) sets SD.
++  state.mstatus()->set_vs(3);
++  state.mstatus()->Submit();
++  EXPECT_TRUE(state.mstatus()->sd());
++  EXPECT_NE(state.mstatus()->AsUint32() & 0x8000'0000U, 0U);
++
++  // Reset() uses Set(uint32_t) and must clear VS, MS, and SD.
++  state.Reset();
++  EXPECT_EQ(state.mstatus()->vs(), 0);
++  EXPECT_EQ(state.mstatus()->ms(), 0);
++  EXPECT_FALSE(state.mstatus()->sd());
++  EXPECT_EQ(state.mstatus()->AsUint32() & 0x8000'0000U, 0U);
++}
++
+ }  // namespace
+diff --git a/cheriot/test/riscv_cheriot_vector_memory_instructions_test.cc b/cheriot/test/riscv_cheriot_vector_memory_instructions_test.cc
+index adca814..9b4cc6f 100644
+--- a/cheriot/test/riscv_cheriot_vector_memory_instructions_test.cc
++++ b/cheriot/test/riscv_cheriot_vector_memory_instructions_test.cc
+@@ -2315,4 +2315,49 @@ TEST_F(RiscVCheriotVInstructionsTest, VlSegmentIndexedWriteOnlyTraps) {
+   }
+   CheckLoadWriteOnlyTraps();
+ }
++
++TEST_F(RiscVCheriotVInstructionsTest,
++       VsetvlClearsVstartAndSetsVillOnInvalidVtype) {
++  // Valid vtype with altfmt (bit 8) set must clear vstart and preserve bit 8.
++  rv_vector_->set_vstart(5);
++  SetRegisterValues<uint32_t>(
++      {{kRs1Name, 4}, {kRs2Name, 0x100U}, {kRdName, 99}});
++  AppendRegisterOperands({kRs1Name, kRs2Name}, {kRdName});
++  SetSemanticFunction(
++      absl::bind_front(&Vsetvl, /*rd_zero=*/false, /*rs1_zero=*/false));
++  instruction_->Execute(nullptr);
++  EXPECT_EQ(rv_vector_->vstart(), 0);
++  EXPECT_FALSE(rv_vector_->vector_exception());
++  EXPECT_EQ(rv_vector_->vtype(), 0x100U);
++  EXPECT_EQ(creg_[kRd]->data_buffer()->Get<uint32_t>(0), 4U);
++
++  // Reserved high bit (bit 9) in vtype sets vill = 0x8000'0000, vl = 0, rd = 0,
++  // and clears stale SEW/LMUL/agnostic fields.
++  rv_vector_->set_vstart(3);
++  SetRegisterValues<uint32_t>(
++      {{kRs1Name, 4}, {kRs2Name, 0x200U}, {kRdName, 0x77U}});
++  instruction_->Execute(nullptr);
++  EXPECT_EQ(rv_vector_->vstart(), 0);
++  EXPECT_TRUE(rv_vector_->vector_exception());
++  EXPECT_EQ(rv_vector_->vtype(), 0x8000'0000U);
++  EXPECT_EQ(rv_vector_->vector_length(), 0);
++  EXPECT_EQ(rv_vector_->vector_length_multiplier(), 0);
++  EXPECT_EQ(rv_vector_->selected_element_width(), 0);
++  EXPECT_FALSE(rv_vector_->vector_tail_agnostic());
++  EXPECT_FALSE(rv_vector_->vector_mask_agnostic());
++  EXPECT_EQ(creg_[kRd]->data_buffer()->Get<uint32_t>(0), 0U);
++
++  // Fractional LMUL yielding VLMAX == 0 (e.g. VLEN=256, SEW=64, LMUL=1/8)
++  // sets vill and clears derived fields.
++  auto mem256 = std::make_unique<TaggedFlatDemandMemory>(8);
++  CheriotState st256("test256", mem256.get(), nullptr);
++  CheriotVectorState vec256(&st256, /*byte_length=*/32);
++  vec256.SetVectorType((0b011U << 3) | 0b101U);  // SEW=64, LMUL=1/8
++  EXPECT_TRUE(vec256.vector_exception());
++  EXPECT_EQ(vec256.vtype(), 0x8000'0000U);
++  EXPECT_EQ(vec256.max_vector_length(), 0);
++  EXPECT_EQ(vec256.selected_element_width(), 0);
++  EXPECT_EQ(vec256.vector_length_multiplier(), 0);
++  st256.set_rv_vector(nullptr);
++}
+ }  // namespace
+diff --git a/cheriot/test/riscv_cheriot_zicsr_instructions_test.cc b/cheriot/test/riscv_cheriot_zicsr_instructions_test.cc
+index b42c349..3bdad93 100644
+--- a/cheriot/test/riscv_cheriot_zicsr_instructions_test.cc
++++ b/cheriot/test/riscv_cheriot_zicsr_instructions_test.cc
+@@ -30,6 +30,7 @@
+ #include "mpact/sim/generic/instruction.h"
+ #include "mpact/sim/util/memory/tagged_flat_demand_memory.h"
+ #include "riscv//riscv_csr.h"
++#include "riscv/riscv_state.h"
+ 
+ // This file contains tests for individual Zicsr instructions.
+ 
+@@ -296,4 +297,32 @@ TEST_F(ZicsrInstructionsTest, RiscVZiCsrrNwNoTrap) {
+   EXPECT_FALSE(trap_taken_);
+ }
+ 
++TEST_F(ZicsrInstructionsTest, ReadOnlyCsrWriteTrapsIllegal) {
++  constexpr uint32_t kSentinel = 0xDEAD'BEEFU;
++  using SemFn = void (*)(Instruction*);
++  for (SemFn fn : {&::mpact::sim::cheriot::RiscVZiCsrrw,
++                   &::mpact::sim::cheriot::RiscVZiCsrrs,
++                   &::mpact::sim::cheriot::RiscVZiCsrrc,
++                   &::mpact::sim::cheriot::RiscVZiCsrrwNr}) {
++    trap_taken_ = false;
++    trap_exception_code_ = 0;
++    instruction_->DecRef();
++    instruction_ = new Instruction(kInstAddress, state_);
++    instruction_->set_size(4);
++    SetRegisterValues<uint32_t>({{kX1, 1}, {kX3, kSentinel}});
++    AppendRegisterOperands(instruction_, {kX1}, {kX3});
++    AppendImmediateOperands(instruction_, std::vector<uint32_t>{kCycleValue});
++    SetSemanticFunction(fn);
++
++    instruction_->Execute(nullptr);
++
++    EXPECT_TRUE(trap_taken_);
++    EXPECT_FALSE(trap_is_interrupt_);
++    EXPECT_EQ(trap_exception_code_,
++              static_cast<uint64_t>(
++                  ::mpact::sim::riscv::ExceptionCode::kIllegalInstruction));
++    EXPECT_EQ(GetRegisterValue<uint32_t>(kX3), kSentinel);
++  }
++}
++
+ }  // namespace
