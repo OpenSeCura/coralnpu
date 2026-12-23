@@ -234,7 +234,7 @@
   "moduleExtensions": {
     "//rules:extensions.bzl%coralnpu_deps_ext": {
       "general": {
-        "bzlTransitiveDigest": "jYUDn4MrhyqdY65NVzOkuZqJPDH+HscAYWiDLd1XOKk=",
+        "bzlTransitiveDigest": "/ZDy2fQDJ1Bzhc4HsaNnCSxiwZhLs+r2p7w+fdMmkuA=",
         "usagesDigest": "1CqV4EO7uDyVS9gQSAvjLugLlCTYAZrVJ16YUY5hgpI=",
         "recordedInputs": [
           "REPO_MAPPING:,bazel_tools bazel_tools",
@@ -449,7 +449,7 @@
               "strip_prefix": "mpact-cheriot-bfd53d8763fac116228af37eee12f83eff49b97a",
               "url": "https://github.com/google/mpact-cheriot/archive/bfd53d8763fac116228af37eee12f83eff49b97a.tar.gz",
               "patches": [
-                "@@//third_party/mpact_cheriot:0000-trap-missing-csr.patch",
+                "@@//third_party/mpact_cheriot:0000-upstream-sync.patch",
                 "@@//third_party/mpact_cheriot:0001-check-kpermitstore.patch",
                 "@@//third_party/mpact_cheriot:0002-fix-nan-box-writecapint.patch",
                 "@@//third_party/mpact_cheriot:0003-fix-vsetvl-nanbox-cs1.patch",

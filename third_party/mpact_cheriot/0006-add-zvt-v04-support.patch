@@ -2426,10 +2426,10 @@ index 0000000..e8c1d8a
 +
 +#endif  // MPACT_CHERIOT_RISCV_CHERIOT_ZVT_INSTRUCTIONS_H_
 diff --git a/cheriot/test/BUILD b/cheriot/test/BUILD
-index 339ce95..239314c 100644
+index d0c69cc..67362c1 100644
 --- a/cheriot/test/BUILD
 +++ b/cheriot/test/BUILD
-@@ -271,6 +271,36 @@ cc_test(
+@@ -289,6 +289,36 @@ cc_test(
      ],
  )
  

@@ -11,10 +11,10 @@ index cd7bffc..375489c 100644
      return;
    }
 diff --git a/cheriot/test/BUILD b/cheriot/test/BUILD
-index 4184f8d..e96a5d1 100644
+index 57153ef..0b712b4 100644
 --- a/cheriot/test/BUILD
 +++ b/cheriot/test/BUILD
-@@ -113,6 +113,23 @@ cc_test(
+@@ -131,6 +131,23 @@ cc_test(
      ],
  )
  

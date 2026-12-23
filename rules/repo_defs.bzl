@@ -113,7 +113,7 @@ def define_mpact_repos():
         strip_prefix = "mpact-cheriot-bfd53d8763fac116228af37eee12f83eff49b97a",
         url = "https://github.com/google/mpact-cheriot/archive/bfd53d8763fac116228af37eee12f83eff49b97a.tar.gz",
         patches = [
-            "@coralnpu_hw//third_party/mpact_cheriot:0000-trap-missing-csr.patch",
+            "@coralnpu_hw//third_party/mpact_cheriot:0000-upstream-sync.patch",
             "@coralnpu_hw//third_party/mpact_cheriot:0001-check-kpermitstore.patch",
             "@coralnpu_hw//third_party/mpact_cheriot:0002-fix-nan-box-writecapint.patch",
             "@coralnpu_hw//third_party/mpact_cheriot:0003-fix-vsetvl-nanbox-cs1.patch",

@@ -7,10 +7,13 @@ bare-metal RVV, BF16, and ZVT kernel test suites under `tests/cheriot/`.
 
 ## Patch Stack
 
-1. `0000-trap-missing-csr.patch`: Backport of upstream
-   `google/mpact-cheriot#15` (`Raise an illegal instruction for a CSR access
-   that fails`) so accesses to unimplemented or unregistered CSRs trap with
-   `kIllegalInstruction`.
+1. `0000-upstream-sync.patch`: Backport of upstream `google/mpact-cheriot`
+   fixes accepted ahead of the pinned GitHub commit `bfd53d8763` (PRs #3–#6,
+   #8–#11, #13, #15, #17, #19, and `CheriotTop` leak fixes: `CAndPerm ~GL` on
+   sealed capabilities, 4-bit `CSeal` otypes, `CUnseal` bounds, `CSetBounds`
+   rounding, `CGetTop`/`CGetLen` saturation, `CSetEqualExact` address checks,
+   `CopyFrom` preservation, `mstatus.MIE` interrupt gating, missing-CSR
+   illegal-instruction traps, `Zcb`, and `CSpecialRW` `mtval` reporting).
 2. `0001-check-kpermitstore.patch`: Enforce `kPermitStore` (raising
    `kCapExPermitStoreViolation`) on CHERIoT vector store instructions.
 3. `0002-fix-nan-box-writecapint.patch`: Remove stray `WriteCapIntResult` call

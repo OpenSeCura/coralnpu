@@ -224,10 +224,10 @@ index 2908aa5..0872b63 100644
    }
    if (!rs1_zero) {  // There is a requested vector length.
 diff --git a/cheriot/test/BUILD b/cheriot/test/BUILD
-index e96a5d1..821ae3b 100644
+index 0b712b4..c117fa6 100644
 --- a/cheriot/test/BUILD
 +++ b/cheriot/test/BUILD
-@@ -122,6 +122,7 @@ cc_test(
+@@ -140,6 +140,7 @@ cc_test(
      tags = ["not_run:arm"],
      deps = [
          "//cheriot:cheriot_state",
@@ -235,7 +235,7 @@ index e96a5d1..821ae3b 100644
          "//cheriot:riscv_cheriot_f",
          "@com_google_googletest//:gtest_main",
          "@mpact-riscv//riscv:riscv_state",
-@@ -253,9 +254,14 @@ cc_test(
+@@ -271,9 +272,14 @@ cc_test(
      size = "small",
      srcs = ["cheriot_rvv_fp_decoder_test.cc"],
      deps = [

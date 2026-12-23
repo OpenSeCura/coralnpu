@@ -1,0 +1,1503 @@
+diff --git a/cheriot/cheriot_getters.h b/cheriot/cheriot_getters.h
+index 3a0804a..a877652 100644
+--- a/cheriot/cheriot_getters.h
++++ b/cheriot/cheriot_getters.h
+@@ -183,6 +183,14 @@ void AddCheriotSourceGetters(SourceOpGetterMap& getter_map,
+     return new ImmediateOperand<uint32_t>(
+         Extractors::Inst16Format::ExtractClImmD(common->inst_word()));
+   });
++  Insert(getter_map, *Enum::kIClbUimm2, [common]() {
++    return new ImmediateOperand<uint32_t>(
++        Extractors::Inst16Format::ExtractClbUimm(common->inst_word()));
++  });
++  Insert(getter_map, *Enum::kIClhUimm2, [common]() {
++    return new ImmediateOperand<uint32_t>(
++        Extractors::Inst16Format::ExtractClhUimm(common->inst_word()));
++  });
+   Insert(getter_map, *Enum::kICshUimm6, [common]() {
+     return new ImmediateOperand<uint32_t>(
+         Extractors::CSH::ExtractUimm6(common->inst_word()));
+diff --git a/cheriot/cheriot_register.cc b/cheriot/cheriot_register.cc
+index 075588d..ef3a0b1 100644
+--- a/cheriot/cheriot_register.cc
++++ b/cheriot/cheriot_register.cc
+@@ -167,14 +167,13 @@ bool CheriotRegister::SetBounds(uint32_t req_base, uint64_t req_length) {
+   // only happen once, so no need to recheck.
+   if (new_exp > exp) {
+     new_top = static_cast<uint64_t>(new_base) + new_length;
+-    if (tag() && (new_top > 0x1'0000'0000ULL)) new_top = 0x1'0000'0000ULL;
+     exp_mask = (1ULL << new_exp) - 1;
+     // Adjust base and top as needed.
+     new_base &= ~exp_mask;
+     new_top_correction = static_cast<uint64_t>((new_top & exp_mask) != 0);
+     new_top &= ~exp_mask;
+     // Correct for any truncation.
+-    new_top += new_top_correction << exp;
++    new_top += new_top_correction << new_exp;
+   }
+   // Set the top and base.
+   set_top(new_top);
+@@ -485,19 +484,19 @@ bool CheriotRegister::IsBackwardSentry() const {
+ }
+ 
+ void CheriotRegister::CopyFrom(const CheriotRegister& other) {
++  // A copy is exact: the fields are copied, not set through the setters (which
++  // mark the bounds dirty), so the encoding is never recomputed.
++  if (&other == this) return;
+   data_buffer()->CopyFrom(other.data_buffer());
+-  if (other.is_null_) {
+-    Expand(address(), 0, /*tag=*/false);
+-    return;
+-  }
+-  is_null_ = false;
+-  set_tag(other.tag());
+-  set_top(other.top());
+-  set_base(other.base());
+-  set_permissions(other.permissions());
+-  set_object_type(other.object_type());
+-  set_reserved(other.reserved());
+-  exponent_ = other.exponent();
++  is_null_ = other.is_null_;
++  tag_ = other.tag_;
++  top_ = other.top_;
++  base_ = other.base_;
++  permissions_ = other.permissions_;
++  permissions_format_ = other.permissions_format_;
++  object_type_ = other.object_type_;
++  reserved_ = other.reserved_;
++  exponent_ = other.exponent_;
+   is_dirty_ = other.is_dirty_;
+   raw_ = other.raw_;
+ }
+diff --git a/cheriot/cheriot_state.cc b/cheriot/cheriot_state.cc
+index 801c793..c4f7e06 100644
+--- a/cheriot/cheriot_state.cc
++++ b/cheriot/cheriot_state.cc
+@@ -565,9 +565,6 @@ void CheriotState::ECall(const Instruction* inst) {
+   }
+ 
+   // Otherwise trap.
+-  std::string where = (inst != nullptr)
+-                          ? absl::StrCat(absl::Hex(inst->address()))
+-                          : "unknown location";
+ 
+   EC code;
+   code = EC::kEnvCallFromMMode;
+@@ -733,7 +730,9 @@ void CheriotState::SignalReturnFromInterrupt() {
+ void CheriotState::CheckForInterrupt() {
+   // Get global interrupts enable bit.
+   bool mie = mstatus_->mie();
+-  // No interrupts can be taken.
++  // Drop an interrupt found while MIE was 1; none can be taken now.
++  is_interrupt_available_ = false;
++  available_interrupt_code_ = InterruptCode::kNone;
+   if (!mie) return;
+ 
+   // Get pending and enabled interrupts.
+@@ -750,7 +749,7 @@ void CheriotState::CheckForInterrupt() {
+ // Take the interrupt that is pending.
+ void CheriotState::TakeAvailableInterrupt(uint64_t epc) {
+   // Make sure an interrupt is set as pending by CheckForInterrupt.
+-  if (!is_interrupt_available_) return;
++  if (!is_interrupt_available_ || !mstatus_->mie()) return;
+   // Initiate the interrupt.
+   Trap(/*is_interrupt*/ true, 0, *available_interrupt_code_, epc, nullptr);
+   // Clear pending interrupt.
+diff --git a/cheriot/cheriot_test_rig_decoder.cc b/cheriot/cheriot_test_rig_decoder.cc
+index 3d375ad..50c215a 100644
+--- a/cheriot/cheriot_test_rig_decoder.cc
++++ b/cheriot/cheriot_test_rig_decoder.cc
+@@ -233,6 +233,21 @@ generic::Instruction* CheriotTestRigDecoder::DecodeInstruction(
+       rs1 = encoding::c_s::ExtractRs1(inst_word16);
+       rs2 = encoding::c_s::ExtractRs2(inst_word16);
+       break;
++    case FormatEnum::kCLB:  // Zcb loads: rd' and rs1'. Stores: rs1' and rs2'.
++      rs1 = encoding::c_l_b::ExtractRs1(inst_word16);
++      if ((opcode == OpcodeEnum::kZcbCsb) || (opcode == OpcodeEnum::kZcbCsh)) {
++        rs2 = encoding::c_l_b::ExtractRs2(inst_word16);
++      } else {
++        rd = encoding::c_l_b::ExtractRd(inst_word16);
++      }
++      break;
++    case FormatEnum::kCU:  // Zcb unary operations: rd'/rs1'. c.mul adds rs2'.
++      rd = encoding::c_u::ExtractRd(inst_word16);
++      rs1 = encoding::c_u::ExtractRs1(inst_word16);
++      if (opcode == OpcodeEnum::kZcbMul) {
++        rs2 = encoding::c_u::ExtractRs2(inst_word16);
++      }
++      break;
+     case FormatEnum::kCSS:  // 1 reg operand: rs2.
+       // cswsp, csdsp
+       rd = 0;
+diff --git a/cheriot/cheriot_top.cc b/cheriot/cheriot_top.cc
+index 007c9de..82909b7 100644
+--- a/cheriot/cheriot_top.cc
++++ b/cheriot/cheriot_top.cc
+@@ -110,6 +110,8 @@ CheriotTop::~CheriotTop() {
+   delete dcache_;
+   if (inst_db_) inst_db_->DecRef();
+   delete rv_bp_manager_;
++  delete rv_ap_manager_;
++  delete rv_ap_memory_if_;
+   delete cheriot_decode_cache_;
+   delete atomic_memory_;
+   delete tagged_watcher_;
+@@ -172,7 +174,9 @@ void CheriotTop::Initialize() {
+   std::string xreg_name;
+   for (int i = 0; i < 32; i++) {
+     reg_name = absl::StrCat(CheriotState::kCregPrefix, i);
+-    (void)state_->AddRegister<CheriotRegister>(reg_name);
++    if (!state_->registers()->contains(reg_name)) {
++      (void)state_->AddRegister<CheriotRegister>(reg_name);
++    }
+     (void)state_->AddRegisterAlias<CheriotRegister>(reg_name,
+                                                     kCRegisterAliases[i]);
+     (void)state_->AddRegisterAlias<CheriotRegister>(reg_name,
+@@ -182,7 +186,9 @@ void CheriotTop::Initialize() {
+   }
+   for (int i = 0; i < 32; i++) {
+     reg_name = absl::StrCat(CheriotState::kFregPrefix, i);
+-    (void)state_->AddRegister<riscv::RVFpRegister>(reg_name);
++    if (!state_->registers()->contains(reg_name)) {
++      (void)state_->AddRegister<riscv::RVFpRegister>(reg_name);
++    }
+     (void)state_->AddRegisterAlias<riscv::RVFpRegister>(reg_name,
+                                                         kFRegisterAliases[i]);
+   }
+diff --git a/cheriot/debug_command_shell.cc b/cheriot/debug_command_shell.cc
+index fb1db03..ad10d1e 100644
+--- a/cheriot/debug_command_shell.cc
++++ b/cheriot/debug_command_shell.cc
+@@ -1452,7 +1452,6 @@ std::string DebugCommandShell::ReadMemory(int core,
+         pad = absl::PadSpec::kZeroPad16;
+         break;
+     }
+-    std::string format_string;
+     if ((format_char == 'x') || (format_char == 'X')) {
+       output = absl::StrCat(absl::Hex(val, pad));
+     } else if (format_char == 'u') {
+diff --git a/cheriot/riscv_cheriot.bin_fmt b/cheriot/riscv_cheriot.bin_fmt
+index 3f0b95d..5bd2ece 100644
+--- a/cheriot/riscv_cheriot.bin_fmt
++++ b/cheriot/riscv_cheriot.bin_fmt
+@@ -448,6 +448,38 @@ format CA[16] : Inst16Format {
+     unsigned rd[5] = 0b01, rs1p;
+ };
+ 
++// Zcb byte and halfword loads and stores: uimm[0] is bit 6, uimm[1] bit 5 (halfword: bit 6 is
++// funct1 and uimm[0] is 0).
++format CLB[16] : Inst16Format {
++  fields:
++    unsigned func6[6];
++    unsigned rs1p[3];
++    unsigned b6[1];
++    unsigned b5[1];
++    unsigned rdp[3];
++    unsigned op[2];
++  overlays:
++    unsigned rs1[5] = 0b01, rs1p;
++    unsigned rd[5] = 0b01, rdp;
++    unsigned rs2[5] = 0b01, rdp;
++    unsigned clb_uimm[2] = b5, b6;
++    unsigned clh_uimm[2] = b5, 0b0;
++};
++
++// Zcb unary operations and c.mul on rd'/rs1' (bits 9:7) and rs2' (bits 4:2).
++format CU[16] : Inst16Format {
++  fields:
++    unsigned func6[6];
++    unsigned rs1p[3];
++    unsigned func2[2];
++    unsigned func3b[3];
++    unsigned op[2];
++  overlays:
++    unsigned rd[5] = 0b01, rs1p;
++    unsigned rs1[5] = 0b01, rs1p;
++    unsigned rs2[5] = 0b01, func3b;
++};
++
+ // Compact instruction encodings.
+ instruction group RiscVCheriotInst16[16] : Inst16Format {
+   caddi4spn : CIW: func3 == 0b000, op == 0b00, imm8 != 0;
+@@ -495,4 +527,16 @@ instruction group RiscVCheriotInst16[16] : Inst16Format {
+   cheriot_cjr_cra   : CR : func4 == 0b1000, rs1 == 1, rs2 == 0, op == 0b10;
+   cheriot_cjalr_cra : CR : func4 == 0b1001, rs1 != 0, rs2 == 0, op == 0b10;
+   cunimp : Inst16Format : func3 == 0b000, bits == 0b0'00000'00000, op == 0b00;
++  // Zcb (Ibex implements it in CHERIoT mode).
++  zcb_clbu   : CLB : func6 == 0b100'000, op == 0b00;
++  zcb_clhu   : CLB : func6 == 0b100'001, b6 == 0, op == 0b00;
++  zcb_clh    : CLB : func6 == 0b100'001, b6 == 1, op == 0b00;
++  zcb_csb    : CLB : func6 == 0b100'010, op == 0b00;
++  zcb_csh    : CLB : func6 == 0b100'011, b6 == 0, op == 0b00;
++  zcb_zext_b : CU  : func6 == 0b100'111, func2 == 0b11, func3b == 0b000, op == 0b01;
++  zcb_sext_b : CU  : func6 == 0b100'111, func2 == 0b11, func3b == 0b001, op == 0b01;
++  zcb_zext_h : CU  : func6 == 0b100'111, func2 == 0b11, func3b == 0b010, op == 0b01;
++  zcb_sext_h : CU  : func6 == 0b100'111, func2 == 0b11, func3b == 0b011, op == 0b01;
++  zcb_not    : CU  : func6 == 0b100'111, func2 == 0b11, func3b == 0b101, op == 0b01;
++  zcb_mul    : CU  : func6 == 0b100'111, func2 == 0b10, op == 0b01;
+ };
+diff --git a/cheriot/riscv_cheriot.isa b/cheriot/riscv_cheriot.isa
+index 44e1e74..595b8c6 100644
+--- a/cheriot/riscv_cheriot.isa
++++ b/cheriot/riscv_cheriot.isa
+@@ -598,6 +598,40 @@ slot riscv32c {
+     cnop{},
+       disasm: "c.nop",
+       semfunc: "&RiscVINop";
++    // Zcb.
++    zcb_clbu{(: c3rs1, I_clb_uimm2 : ), (: : c3rd)},
++      disasm: "c.lbu", "%c3rd, %I_clb_uimm2(%c3rs1)",
++      semfunc: "&RiscVILbu", "&RiscVILbuChild";
++    zcb_clhu{(: c3rs1, I_clh_uimm2 : ), (: : c3rd)},
++      disasm: "c.lhu", "%c3rd, %I_clh_uimm2(%c3rs1)",
++      semfunc: "&RiscVILhu", "&RiscVILhuChild";
++    zcb_clh{(: c3rs1, I_clh_uimm2 : ), (: : c3rd)},
++      disasm: "c.lh", "%c3rd, %I_clh_uimm2(%c3rs1)",
++      semfunc: "&RiscVILh", "&RiscVILhChild";
++    zcb_csb{: c3rs1, I_clb_uimm2, c3cs2 : },
++      disasm: "c.sb", "%c3cs2, %I_clb_uimm2(%c3rs1)",
++      semfunc: "&RiscVISb";
++    zcb_csh{: c3rs1, I_clh_uimm2, c3cs2 : },
++      disasm: "c.sh", "%c3cs2, %I_clh_uimm2(%c3rs1)",
++      semfunc: "&RiscVISh";
++    zcb_zext_b{: c3rs1 : c3rs1},
++      disasm: "c.zext.b", "%c3rs1",
++      semfunc: "&ZcbZextB";
++    zcb_sext_b{: c3rs1 : c3rs1},
++      disasm: "c.sext.b", "%c3rs1",
++      semfunc: "&ZcbSextB";
++    zcb_zext_h{: c3rs1 : c3rs1},
++      disasm: "c.zext.h", "%c3rs1",
++      semfunc: "&ZcbZextH";
++    zcb_sext_h{: c3rs1 : c3rs1},
++      disasm: "c.sext.h", "%c3rs1",
++      semfunc: "&ZcbSextH";
++    zcb_not{: c3rs1 : c3rs1},
++      disasm: "c.not", "%c3rs1",
++      semfunc: "&ZcbNot";
++    zcb_mul{: c3rs1, c3rs2 : c3rs1},
++      disasm: "c.mul", "%c3rs1, %c3rs2",
++      semfunc: "&MMul";
+     chint{},
+       disasm: "c.hint",
+       semfunc: "&RiscVINop";
+diff --git a/cheriot/riscv_cheriot_i_instructions.cc b/cheriot/riscv_cheriot_i_instructions.cc
+index e663619..1a3e40b 100644
+--- a/cheriot/riscv_cheriot_i_instructions.cc
++++ b/cheriot/riscv_cheriot_i_instructions.cc
+@@ -96,6 +96,37 @@ void RiscVIXor(const Instruction* instruction) {
+       instruction, [](UIntReg a, UIntReg b) { return a ^ b; });
+ }
+ 
++void ZcbZextB(const Instruction* instruction) {
++  RVCheriotUnaryOp<RegisterType, UIntReg, UIntReg>(
++      instruction, [](UIntReg a) -> UIntReg { return a & 0xff; });
++}
++
++void ZcbSextB(const Instruction* instruction) {
++  RVCheriotUnaryOp<RegisterType, UIntReg, UIntReg>(
++      instruction, [](UIntReg a) -> UIntReg {
++        return static_cast<UIntReg>(
++            static_cast<int32_t>(static_cast<int8_t>(a)));
++      });
++}
++
++void ZcbZextH(const Instruction* instruction) {
++  RVCheriotUnaryOp<RegisterType, UIntReg, UIntReg>(
++      instruction, [](UIntReg a) -> UIntReg { return a & 0xffff; });
++}
++
++void ZcbSextH(const Instruction* instruction) {
++  RVCheriotUnaryOp<RegisterType, UIntReg, UIntReg>(
++      instruction, [](UIntReg a) -> UIntReg {
++        return static_cast<UIntReg>(
++            static_cast<int32_t>(static_cast<int16_t>(a)));
++      });
++}
++
++void ZcbNot(const Instruction* instruction) {
++  RVCheriotUnaryOp<RegisterType, UIntReg, UIntReg>(
++      instruction, [](UIntReg a) -> UIntReg { return ~a; });
++}
++
+ void RiscVISll(const Instruction* instruction) {
+   RVCheriotBinaryOp<RegisterType, UIntReg, UIntReg>(
+       instruction, [](UIntReg a, UIntReg b) { return a << (b & 0x1f); });
+diff --git a/cheriot/riscv_cheriot_i_instructions.h b/cheriot/riscv_cheriot_i_instructions.h
+index f82dc38..5e2ba92 100644
+--- a/cheriot/riscv_cheriot_i_instructions.h
++++ b/cheriot/riscv_cheriot_i_instructions.h
+@@ -49,6 +49,12 @@ void RiscVISltu(const Instruction* instruction);
+ void RiscVIAnd(const Instruction* instruction);
+ void RiscVIOr(const Instruction* instruction);
+ void RiscVIXor(const Instruction* instruction);
++// Zcb unary operations (c.zext.b, c.sext.b, c.zext.h, c.sext.h, c.not).
++void ZcbZextB(const Instruction* instruction);
++void ZcbSextB(const Instruction* instruction);
++void ZcbZextH(const Instruction* instruction);
++void ZcbSextH(const Instruction* instruction);
++void ZcbNot(const Instruction* instruction);
+ void RiscVISll(const Instruction* instruction);
+ void RiscVISrl(const Instruction* instruction);
+ void RiscVISra(const Instruction* instruction);
+diff --git a/cheriot/riscv_cheriot_instructions.cc b/cheriot/riscv_cheriot_instructions.cc
+index 56fc375..23a2c18 100644
+--- a/cheriot/riscv_cheriot_instructions.cc
++++ b/cheriot/riscv_cheriot_instructions.cc
+@@ -98,7 +98,9 @@ void CheriotCAndPerm(const Instruction* instruction) {
+   auto perms_to_keep = generic::GetInstructionSource<uint32_t>(instruction, 1);
+   auto new_perms = perms & perms_to_keep;
+   auto* cap_dest = GetCapDest(instruction, 0);
+-  bool valid = !cap_src->IsSealed();
++  bool valid = !cap_src->IsSealed() ||
++               ((perms_to_keep | CheriotRegister::kPermitGlobal) &
++                CheriotRegister::kPermitMask) == CheriotRegister::kPermitMask;
+   cap_dest->CopyFrom(*cap_src);
+   cap_dest->ClearPermissions(perms ^ new_perms);
+   if (!valid) cap_dest->Invalidate();
+@@ -131,7 +133,7 @@ void CheriotCGetLen(const Instruction* instruction) {
+   auto* cs1 = GetCapSource(instruction, 0);
+   auto [base, top] = cs1->ComputeBounds();
+   uint64_t length = top - base;
+-  if (length == 0x1'0000'0000ULL) length = 0xffff'ffff;
++  if (length > 0xffff'ffffULL) length = 0xffff'ffff;
+   WriteCapIntResult<uint32_t>(instruction, 0, length);
+ }
+ 
+@@ -148,7 +150,7 @@ void CheriotCGetTag(const Instruction* instruction) {
+ void CheriotCGetTop(const Instruction* instruction) {
+   auto* cs1 = GetCapSource(instruction, 0);
+   auto [unused, top] = cs1->ComputeBounds();
+-  if (top == 0x1'0000'0000ULL) {
++  if (top > 0xffff'ffffULL) {
+     top = 0xffff'ffff;
+   }
+   WriteCapIntResult<uint32_t>(instruction, 0, top);
+@@ -481,7 +483,7 @@ void CheriotCSc(const Instruction* instruction) {
+     return;
+   }
+   if (!cs1->HasPermission(CapReg::kPermitStoreLocalCapability) && cs2->tag() &&
+-      (!cs2->HasPermission(CapReg::kPermitGlobal) || cs2->IsBackwardSentry())) {
++      !cs2->HasPermission(CapReg::kPermitGlobal)) {
+     tag = 0;
+   }
+   if (!cs1->IsInBounds(address, CapReg::kCapabilitySizeInBytes)) {
+@@ -534,9 +536,11 @@ void CheriotCSeal(const Instruction* instruction) {
+                    permitted_otype && cs2->IsUnsealed();
+   auto cs2_address = cs2->address();
+   cd->CopyFrom(*cs1);
++  // A null register reads its object type as 0: expand it first, as Seal does.
++  if (cd->is_null()) cd->Expand(cd->address(), 0, /*tag=*/false);
+   cd->set_object_type(
+       cs2_address &
+-      ((1 << (CapReg::kObjectType[0] - CapReg::kObjectType[1] + 1))) - 1);
++      ((1 << (CapReg::kObjectType[0] - CapReg::kObjectType[1] + 1 + 1))) - 1);
+   if (!permitted || !valid) cd->Invalidate();
+ }
+ 
+@@ -610,8 +614,9 @@ void CheriotCSetBoundsRoundDown(const Instruction* instruction) {
+ void CheriotCSetEqualExact(const Instruction* instruction) {
+   auto* cs1 = GetCapSource(instruction, 0);
+   auto* cs2 = GetCapSource(instruction, 1);
+-  uint32_t equal =
+-      (cs1->tag() == cs2->tag()) && (cs1->Compress() == cs2->Compress());
++  uint32_t equal = (cs1->tag() == cs2->tag()) &&
++                   (cs1->Compress() == cs2->Compress()) &&
++                   (cs1->address() == cs2->address());
+   WriteCapIntResult(instruction, 0, equal);
+ }
+ 
+@@ -630,7 +635,7 @@ void CheriotCSpecialR(const Instruction* instruction) {
+   if (!state->pcc()->HasPermission(CapReg::kPermitAccessSystemRegisters)) {
+     state->HandleCheriRegException(
+         instruction, instruction->address(),
+-        EC::kCapExPermitAccessSystemRegistersViolation, state->pcc());
++        EC::kCapExPermitAccessSystemRegistersViolation, scr);
+     return;
+   }
+   cd->CopyFrom(*scr);
+@@ -645,7 +650,7 @@ void CheriotCSpecialRW(const Instruction* instruction) {
+   if (!state->pcc()->HasPermission(CapReg::kPermitAccessSystemRegisters)) {
+     state->HandleCheriRegException(
+         instruction, instruction->address(),
+-        EC::kCapExPermitAccessSystemRegistersViolation, state->pcc());
++        EC::kCapExPermitAccessSystemRegistersViolation, scr);
+     return;
+   }
+   auto* temp_reg = state->temp_reg();
+@@ -699,9 +704,9 @@ void CheriotCUnseal(const Instruction* instruction) {
+   auto* cd = GetCapDest(instruction, 0);
+   bool valid = true;
+   if (!cs2->tag() || !cs1->IsSealed() || cs2->IsSealed() ||
+-      (cs2->address() != cs1->object_type()) ||
+       !cs2->HasPermission(CapReg::kPermitUnseal) ||
+-      (cs2->address() < cs2->base()) || (cs2->address() >= cs2->top())) {
++      (cs1->object_type() < cs2->base()) ||
++      (cs1->object_type() >= cs2->top())) {
+     valid = false;
+   }
+   auto cs2_permissions = cs2->permissions();
+diff --git a/cheriot/riscv_cheriot_zicsr_instructions.cc b/cheriot/riscv_cheriot_zicsr_instructions.cc
+index 7225273..63d6948 100644
+--- a/cheriot/riscv_cheriot_zicsr_instructions.cc
++++ b/cheriot/riscv_cheriot_zicsr_instructions.cc
+@@ -130,6 +130,8 @@ static inline void RVZiCsrrw(Instruction* instruction) {
+                                absl::Hex(instruction->address()),
+                                " failed to read CSR 0x", absl::Hex(csr_index),
+                                ": ", result.status().message());
++    state->Trap(false, 0, *RV_EC::kIllegalInstruction, instruction->address(),
++                instruction);
+     return;
+   }
+   // Get the new value.
+@@ -158,6 +160,8 @@ static inline void RVZiCsrrs(Instruction* instruction) {
+                                absl::Hex(instruction->address()),
+                                " failed to read CSR 0x", absl::Hex(csr_index),
+                                ": ", result.status().message());
++    state->Trap(false, 0, *RV_EC::kIllegalInstruction, instruction->address(),
++                instruction);
+     return;
+   }
+   // Get the new value.
+@@ -186,6 +190,8 @@ static inline void RVZiCsrrc(Instruction* instruction) {
+                                absl::Hex(instruction->address()),
+                                " failed to read CSR 0x", absl::Hex(csr_index),
+                                ": ", result.status().message());
++    state->Trap(false, 0, *RV_EC::kIllegalInstruction, instruction->address(),
++                instruction);
+     return;
+   }
+   // Get the new value.
+@@ -213,6 +219,8 @@ static inline void RVZiCsrrwNr(Instruction* instruction) {
+                                absl::Hex(instruction->address()),
+                                " failed to write CSR 0x", absl::Hex(csr_index),
+                                ": ", result.status().message());
++    state->Trap(false, 0, *RV_EC::kIllegalInstruction, instruction->address(),
++                instruction);
+     return;
+   }
+   auto* csr = result.value();
+@@ -236,6 +244,8 @@ static inline void RVZiCsrrNw(Instruction* instruction) {
+                                absl::Hex(instruction->address()),
+                                " failed to read CSR 0x", absl::Hex(csr_index),
+                                ": ", result.status().message());
++    state->Trap(false, 0, *RV_EC::kIllegalInstruction, instruction->address(),
++                instruction);
+     return;
+   }
+   // Get the CSR object.
+diff --git a/cheriot/test/BUILD b/cheriot/test/BUILD
+index 4184f8d..57153ef 100644
+--- a/cheriot/test/BUILD
++++ b/cheriot/test/BUILD
+@@ -55,6 +55,24 @@ cc_test(
+     ],
+ )
+ 
++cc_test(
++    name = "cheriot_step_test",
++    size = "small",
++    srcs = ["cheriot_step_test.cc"],
++    deps = [
++        "//cheriot:cheriot_state",
++        "//cheriot:cheriot_test_rig_lib",
++        "//cheriot:cheriot_top",
++        "//cheriot:riscv_cheriot_decoder",
++        "@abseil-cpp//absl/log:check",
++        "@abseil-cpp//absl/status",
++        "@abseil-cpp//absl/strings",
++        "@com_google_googletest//:gtest_main",
++        "@mpact-sim//mpact/sim/generic:core",
++        "@mpact-sim//mpact/sim/util/memory",
++    ],
++)
++
+ cc_test(
+     name = "riscv_cheriot_instructions_test",
+     size = "small",
+@@ -563,3 +581,18 @@ cc_test(
+         "@mpact-sim//mpact/sim/util/memory",
+     ],
+ )
++
++cc_test(
++    name = "cheriot_top_test",
++    size = "small",
++    srcs = ["cheriot_top_test.cc"],
++    deps = [
++        "//cheriot:cheriot_state",
++        "//cheriot:cheriot_top",
++        "//cheriot:riscv_cheriot_decoder",
++        "@abseil-cpp//absl/log:check",
++        "@com_google_googletest//:gtest_main",
++        "@mpact-sim//mpact/sim/generic:core",
++        "@mpact-sim//mpact/sim/util/memory",
++    ],
++)
+diff --git a/cheriot/test/cheriot_register_test.cc b/cheriot/test/cheriot_register_test.cc
+index 262dd30..1fa71e0 100644
+--- a/cheriot/test/cheriot_register_test.cc
++++ b/cheriot/test/cheriot_register_test.cc
+@@ -482,6 +482,83 @@ TEST_F(CheriotRegisterTest, CopyFrom) {
+   EXPECT_EQ(cap_reg_copy->object_type(), cap_reg()->object_type());
+ }
+ 
++// CopyFrom keeps the encoded bits, also when a register is copied onto itself.
++// Rule: moving a capability between registers (CMove, CSetAddr cd, cd, a trap
++// copying PCC to MEPCC) does not change its 64-bit memory representation
++// (CHERIoT ISA); CSetEqualExact and a store of the register must see the
++// original bits.
++// Set-up: metadata 0x040200 (exponent 1) and 0x000400 (exponent 0) both decode
++// to base 0 and top 2, so only the encoded bits show a re-encoding. The
++// register is copied to a second register and onto itself.
++// Before (upstream): CopyFrom went through set_top and set_base, which mark the
++// bounds dirty, so the next Compress re-encoded them at the smallest exponent
++// and returned 0x000400; a copy onto itself did the same (CSetAddr c11, c11).
++// Expected: both registers stay untagged at address 0 and Compress returns
++// 0x040200.
++TEST_F(CheriotRegisterTest, CopyFromKeepsEncoding) {
++  constexpr uint32_t kMetadata = 0x040200;
++  auto cap_reg_copy = std::make_unique<CheriotRegister>(arch_state_, "copy");
++  cap_reg()->Expand(/*address=*/0, kMetadata, /*tag=*/false);
++  ASSERT_EQ(cap_reg()->Compress(), kMetadata);
++  cap_reg_copy->CopyFrom(*cap_reg());
++  cap_reg()->CopyFrom(*cap_reg());
++  for (CheriotRegister* reg : {cap_reg(), cap_reg_copy.get()}) {
++    EXPECT_FALSE(reg->tag());
++    EXPECT_EQ(reg->address(), 0);
++    EXPECT_EQ(reg->Compress(), kMetadata);
++  }
++}
++
++// CopyFrom keeps a null capability (an integer held in a capability register).
++// Rule: a copy is the same capability, so every field, the encoded bits and the
++// bounds derived after a later address change must match the source (CHERIoT
++// ISA, CMove).
++// Set-up: the source is left as WriteCapIntResult leaves a register after an
++// integer write (null capability, address 0x1234). It is copied to a second
++// register and onto itself; then all three move to address 0x5678.
++// Before (upstream): a null source was not copied field by field; the copy was
++// rebuilt with Expand(address, 0, false). The fields and bits match here, but
++// the copy (and a register copied onto itself) lost the null flag, so code that
++// treats a null register specially (SetBounds, for one) no longer did.
++// Expected: tag, address, base, top, length, permissions, object type, encoded
++// bits and the null flag equal the source's, before and after the address
++// change.
++TEST_F(CheriotRegisterTest, CopyFromKeepsNull) {
++  constexpr uint32_t kAddress = 0x1234;
++  auto source = std::make_unique<CheriotRegister>(arch_state_, "source");
++  // As WriteCapIntResult leaves a register after an integer write.
++  source->ResetNull();
++  source->data_buffer()->Set<uint32_t>(0, kAddress);
++  source->Invalidate();
++  source->set_is_null();
++  auto copy = std::make_unique<CheriotRegister>(arch_state_, "copy");
++  auto self = std::make_unique<CheriotRegister>(arch_state_, "self");
++  self->ResetNull();
++  self->data_buffer()->Set<uint32_t>(0, kAddress);
++  self->Invalidate();
++  self->set_is_null();
++  copy->CopyFrom(*source);
++  self->CopyFrom(*self);
++  for (CheriotRegister* reg : {copy.get(), self.get()}) {
++    EXPECT_EQ(reg->tag(), source->tag());
++    EXPECT_EQ(reg->address(), source->address());
++    EXPECT_EQ(reg->base(), source->base());
++    EXPECT_EQ(reg->top(), source->top());
++    EXPECT_EQ(reg->length(), source->length());
++    EXPECT_EQ(reg->permissions(), source->permissions());
++    EXPECT_EQ(reg->object_type(), source->object_type());
++    EXPECT_EQ(reg->Compress(), source->Compress());
++    EXPECT_EQ(reg->is_null(), source->is_null());
++  }
++  for (CheriotRegister* reg : {source.get(), copy.get(), self.get()})
++    reg->SetAddress(0x5678);
++  for (CheriotRegister* reg : {copy.get(), self.get()}) {
++    EXPECT_EQ(reg->base(), source->base());
++    EXPECT_EQ(reg->top(), source->top());
++    EXPECT_EQ(reg->Compress(), source->Compress());
++  }
++}
++
+ // Test compress/expand of bounds.
+ TEST_F(CheriotRegisterTest, CompressExpand) {
+   // First some random combinations.
+diff --git a/cheriot/test/cheriot_step_test.cc b/cheriot/test/cheriot_step_test.cc
+new file mode 100644
+index 0000000..fbd2b2e
+--- /dev/null
++++ b/cheriot/test/cheriot_step_test.cc
+@@ -0,0 +1,341 @@
++// Copyright 2026 Google LLC
++//
++// Licensed under the Apache License, Version 2.0 (the "License");
++// you may not use this file except in compliance with the License.
++// You may obtain a copy of the License at
++//
++//     http://www.apache.org/licenses/LICENSE-2.0
++//
++// Unless required by applicable law or agreed to in writing, software
++// distributed under the License is distributed on an "AS IS" BASIS,
++// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++// See the License for the specific language governing permissions and
++// limitations under the License.
++
++// End-to-end tests: each test places real instruction encodings in memory,
++// runs them through the decoder and CheriotTop::Step, and checks what software
++// can observe (mcause, mtval, MEPCC, PCC and the general registers). This
++// exercises the decoder, the semantic functions and the trap path together.
++//
++// The expected values come from the CHERIoT ISA and CHERIoT-Sail, the RISC-V
++// privileged specification, or the CHERIoT Ibex documentation, as stated in
++// each test.
++
++#include <cstdint>
++#include <ios>
++#include <string>
++
++#include "absl/log/check.h"
++#include "absl/status/status.h"
++#include "absl/strings/str_cat.h"
++#include "cheriot/cheriot_decoder.h"
++#include "cheriot/cheriot_register.h"
++#include "cheriot/cheriot_state.h"
++#include "cheriot/cheriot_test_rig_decoder.h"
++#include "cheriot/cheriot_top.h"
++#include "googlemock/include/gmock/gmock.h"
++#include "mpact/sim/generic/data_buffer.h"
++#include "mpact/sim/util/memory/tagged_flat_demand_memory.h"
++
++namespace {
++
++using ::mpact::sim::cheriot::CheriotDecoder;
++using ::mpact::sim::cheriot::CheriotRegister;
++using ::mpact::sim::cheriot::CheriotState;
++using ::mpact::sim::cheriot::CheriotTestRigDecoder;
++using ::mpact::sim::cheriot::CheriotTop;
++using ::mpact::sim::util::TaggedFlatDemandMemory;
++using PB = CheriotRegister::PermissionBits;
++
++constexpr uint32_t kCode = 0x1000;     // First instruction.
++constexpr uint32_t kHandler = 0x2000;  // MTCC address (trap vector).
++constexpr uint32_t kData = 0x3000;     // Data for loads.
++
++// mcause values.
++constexpr uint32_t kNoTrap = 0;  // mcause after reset.
++constexpr uint32_t kIllegalInstruction = 2;
++constexpr uint32_t kMachineTimerInterrupt = 0x8000'0007;
++
++class CheriotStepTest : public testing::Test {
++ protected:
++  CheriotStepTest() {
++    mem_ = new TaggedFlatDemandMemory(8);
++    state_ = new CheriotState("test", mem_);
++    decoder_ = new CheriotDecoder(state_, mem_);
++    top_ = new CheriotTop("test", state_, decoder_);
++    // PCC and MTCC are execute roots (all permissions, full bounds).
++    state_->pcc()->ResetExecuteRoot();
++    state_->pcc()->set_address(kCode);
++    state_->mtcc()->ResetExecuteRoot();
++    state_->mtcc()->set_address(kHandler);
++  }
++
++  ~CheriotStepTest() override {
++    delete top_;
++    delete decoder_;
++    delete state_;
++    delete mem_;
++  }
++
++  void Put32(uint32_t address, uint32_t word) {
++    auto* db = state_->db_factory()->Allocate<uint32_t>(1);
++    db->Set<uint32_t>(0, word);
++    mem_->Store(address, db);
++    db->DecRef();
++  }
++
++  // A 16-bit instruction followed by c.nop, so the next fetch is defined.
++  void Put16(uint32_t address, uint16_t half) {
++    Put32(address, 0x0001'0000u | half);
++  }
++
++  void Put8(uint32_t address, uint8_t byte) {
++    auto* db = state_->db_factory()->Allocate<uint8_t>(1);
++    db->Set<uint8_t>(0, byte);
++    mem_->Store(address, db);
++    db->DecRef();
++  }
++
++  uint32_t Get16(uint32_t address) {
++    auto* db = state_->db_factory()->Allocate<uint16_t>(1);
++    mem_->Load(address, db, nullptr, nullptr);
++    uint32_t half = db->Get<uint16_t>(0);
++    db->DecRef();
++    return half;
++  }
++
++  void Step(int n = 1) { CHECK_OK(top_->Step(n).status()); }
++
++  uint32_t Csr(const std::string& name) {
++    auto csr = state_->csr_set()->GetCsr(name);
++    CHECK_OK(csr.status()) << name;
++    return csr.value()->GetUint32();
++  }
++
++  CheriotRegister* Creg(int n) {
++    return static_cast<CheriotRegister*>(
++        state_->registers()->at(absl::StrCat("c", n)));
++  }
++
++  uint32_t Pc() { return state_->pcc()->address(); }
++
++  // The instruction at `epc` trapped with `cause` and `mtval`, and execution
++  // continues at the trap vector.
++  void ExpectTrap(uint32_t cause, uint32_t mtval, uint32_t epc) {
++    EXPECT_EQ(Csr("mcause"), cause);
++    EXPECT_EQ(Csr("mtval"), mtval);
++    EXPECT_EQ(state_->mepcc()->address(), epc);
++    EXPECT_EQ(Pc(), kHandler);
++  }
++
++  // The instruction at `epc` raised an illegal instruction exception (mtval not
++  // checked) and execution continues at the trap vector.
++  void ExpectIllegal(uint32_t epc) {
++    EXPECT_EQ(Csr("mcause"), kIllegalInstruction);
++    EXPECT_EQ(state_->mepcc()->address(), epc);
++    EXPECT_EQ(Pc(), kHandler);
++  }
++
++  // The instruction executed without a trap.
++  void ExpectNoTrap(uint32_t next_pc) {
++    EXPECT_EQ(Csr("mcause"), kNoTrap);
++    EXPECT_EQ(Pc(), next_pc);
++  }
++
++  TaggedFlatDemandMemory* mem_;
++  CheriotState* state_;
++  CheriotDecoder* decoder_;
++  CheriotTop* top_;
++};
++
++// Interrupts are taken only while mstatus.MIE = 1.
++// Rule: "interrupts are globally enabled when xIE=1 and globally disabled when
++// xIE=0." (RISC-V privileged ISA, mstatus). MPACT looks for interrupts after
++// each instruction, so the decision must use MIE at that point.
++// Program: MIE = 1, mie.MTIE = 1, mip.MTIP raised; at 0x1000
++// csrrci x0, mstatus, 8 (0x30047073) clears MIE.
++// Before (upstream): the interrupt seen while MIE was 1 was kept and taken
++// after csrrci (mcause 0x80000007) although MIE was then 0.
++// Expected: no interrupt; execution continues at 0x1004.
++TEST_F(CheriotStepTest, NoInterruptAfterMieCleared) {
++  state_->mstatus()->set_mie(1);
++  state_->mstatus()->Submit();  // The setters are buffered.
++  state_->mie()->set_mtie(1);
++  state_->mip()->set_mtip(1);
++  state_->CheckForInterrupt();
++  ASSERT_TRUE(state_->is_interrupt_available());
++  Put32(kCode, 0x3004'7073);  // csrrci x0, mstatus, 8
++  Step();
++  ExpectNoTrap(kCode + 4);
++  EXPECT_EQ(state_->mstatus()->mie(), 0);
++}
++
++// Control for the test above: the same set-up with MIE left at 1 takes the
++// interrupt after the instruction, on the fork and upstream.
++// Program: at 0x1000 addi x0, x0, 0 (0x00000013).
++// Expected: mcause 0x80000007, MEPCC 0x1004, PC at the trap vector.
++TEST_F(CheriotStepTest, InterruptTakenWithMieSet) {
++  state_->mstatus()->set_mie(1);
++  state_->mstatus()->Submit();  // The setters are buffered.
++  state_->mie()->set_mtie(1);
++  state_->mip()->set_mtip(1);
++  state_->CheckForInterrupt();
++  ASSERT_TRUE(state_->is_interrupt_available());
++  Put32(kCode, 0x0000'0013);  // nop
++  Step();
++  EXPECT_EQ(Csr("mcause"), kMachineTimerInterrupt);
++  EXPECT_EQ(state_->mepcc()->address(), kCode + 4);
++  EXPECT_EQ(Pc(), kHandler);
++}
++
++// A CSR that does not exist.
++// Rule: "Attempts to access a non-existent CSR raise an illegal instruction
++// exception." (RISC-V privileged ISA, CSR address mapping).
++// Program: csrr x1, 0x30b (0x30b020f3), a machine-level CSR number that neither
++// the privileged specification nor Ibex defines. (An S-mode number such as satp
++// is rejected by the privilege check on both versions, so it does not show
++// this.) Before (upstream): an error was logged and execution continued at
++// 0x1004. Expected: illegal instruction (mcause 2), x1 not written.
++TEST_F(CheriotStepTest, MissingCsrIsIllegal) {
++  Creg(1)->set_address(0xdead'beef);
++  Put32(kCode, 0x30b0'20f3);  // csrr x1, 0x30b
++  Step();
++  ExpectIllegal(kCode);
++  EXPECT_EQ(Creg(1)->address(), 0xdead'beef);
++}
++
++// Zcb instructions.
++// Rule: Zcb adds c.lbu, c.lhu, c.lh, c.sb, c.sh, c.zext.b, c.sext.b, c.zext.h,
++// c.sext.h, c.not and c.mul (RISC-V Zc extensions); CHERIoT Ibex implements
++// them.
++// Before (upstream): every Zcb encoding raised an illegal instruction.
++// Expected: each instruction executes and writes the value below.
++TEST_F(CheriotStepTest, ZcbZextB) {
++  Creg(8)->set_address(0x1234'56f0);
++  Put16(kCode, 0x9c61);  // c.zext.b x8
++  Step();
++  ExpectNoTrap(kCode + 2);
++  EXPECT_EQ(Creg(8)->address(), 0xf0);
++}
++
++TEST_F(CheriotStepTest, ZcbNot) {
++  Creg(8)->set_address(0x0000'ff00);
++  Put16(kCode, 0x9c75);  // c.not x8
++  Step();
++  ExpectNoTrap(kCode + 2);
++  EXPECT_EQ(Creg(8)->address(), 0xffff'00ff);
++}
++
++TEST_F(CheriotStepTest, ZcbMul) {
++  Creg(8)->set_address(7);
++  Creg(9)->set_address(6);
++  Put16(kCode, 0x9c45);  // c.mul x8, x9
++  Step();
++  ExpectNoTrap(kCode + 2);
++  EXPECT_EQ(Creg(8)->address(), 42);
++}
++
++// c.lbu loads through the capability in the base register (c8 = memory root).
++TEST_F(CheriotStepTest, ZcbLbu) {
++  Creg(8)->ResetMemoryRoot();
++  Creg(8)->set_address(kData);
++  Put8(kData + 1, 0xa5);
++  Put16(kCode, 0x8044);  // c.lbu x9, 1(x8)
++  Step();
++  ExpectNoTrap(kCode + 2);
++  EXPECT_EQ(Creg(9)->address(), 0xa5);
++}
++
++TEST_F(CheriotStepTest, ZcbSextB) {
++  Creg(8)->set_address(0x1234'5680);
++  Put16(kCode, 0x9c65);  // c.sext.b x8
++  Step();
++  ExpectNoTrap(kCode + 2);
++  EXPECT_EQ(Creg(8)->address(), 0xffff'ff80);
++}
++
++TEST_F(CheriotStepTest, ZcbZextH) {
++  Creg(8)->set_address(0x1234'8765);
++  Put16(kCode, 0x9c69);  // c.zext.h x8
++  Step();
++  ExpectNoTrap(kCode + 2);
++  EXPECT_EQ(Creg(8)->address(), 0x8765);
++}
++
++TEST_F(CheriotStepTest, ZcbSextH) {
++  Creg(8)->set_address(0x1234'8765);
++  Put16(kCode, 0x9c6d);  // c.sext.h x8
++  Step();
++  ExpectNoTrap(kCode + 2);
++  EXPECT_EQ(Creg(8)->address(), 0xffff'8765);
++}
++
++TEST_F(CheriotStepTest, ZcbLhu) {
++  Creg(8)->ResetMemoryRoot();
++  Creg(8)->set_address(kData);
++  Put8(kData + 2, 0x65);
++  Put8(kData + 3, 0x87);
++  Put16(kCode, 0x8424);  // c.lhu x9, 2(x8)
++  Step();
++  ExpectNoTrap(kCode + 2);
++  EXPECT_EQ(Creg(9)->address(), 0x8765);
++}
++
++TEST_F(CheriotStepTest, ZcbLh) {
++  Creg(8)->ResetMemoryRoot();
++  Creg(8)->set_address(kData);
++  Put8(kData + 2, 0x65);
++  Put8(kData + 3, 0x87);
++  Put16(kCode, 0x8464);  // c.lh x9, 2(x8)
++  Step();
++  ExpectNoTrap(kCode + 2);
++  EXPECT_EQ(Creg(9)->address(), 0xffff'8765);
++}
++
++TEST_F(CheriotStepTest, ZcbSb) {
++  Creg(8)->ResetMemoryRoot();
++  Creg(8)->set_address(kData);
++  Creg(9)->set_address(0x1234'56a5);
++  Put32(kData, 0);
++  Put16(kCode, 0x8864);  // c.sb x9, 3(x8)
++  Step();
++  ExpectNoTrap(kCode + 2);
++  EXPECT_EQ(Get16(kData + 2), 0xa500);
++}
++
++TEST_F(CheriotStepTest, ZcbSh) {
++  Creg(8)->ResetMemoryRoot();
++  Creg(8)->set_address(kData);
++  Creg(9)->set_address(0x1234'8765);
++  Put32(kData, 0);
++  Put16(kCode, 0x8c24);  // c.sh x9, 2(x8)
++  Step();
++  ExpectNoTrap(kCode + 2);
++  EXPECT_EQ(Get16(kData + 2), 0x8765);
++  EXPECT_EQ(Get16(kData), 0);
++}
++
++// The TestRIG trace reports the registers each Zcb instruction reads and
++// writes (rvfi_rd_addr, rvfi_rs1_addr, rvfi_rs2_addr).
++TEST_F(CheriotStepTest, ZcbRegistersInTestRig) {
++  CheriotTestRigDecoder rig_decoder(state_);
++  struct Case {
++    uint32_t word;
++    int rd, rs1, rs2;
++  };
++  for (const Case& c : {Case{0x8044, 9, 8, 0},     // c.lbu x9, 1(x8)
++                        Case{0x8464, 9, 8, 0},     // c.lh x9, 2(x8)
++                        Case{0x8864, 0, 8, 9},     // c.sb x9, 3(x8)
++                        Case{0x8c24, 0, 8, 9},     // c.sh x9, 2(x8)
++                        Case{0x9c6d, 8, 8, 0},     // c.sext.h x8
++                        Case{0x9c45, 8, 8, 9}}) {  // c.mul x8, x9
++    CheriotTestRigDecoder::DecodeInfo info;
++    auto* inst = rig_decoder.DecodeInstruction(kCode, c.word, info);
++    inst->DecRef();
++    EXPECT_EQ(info.rd, c.rd) << std::hex << c.word;
++    EXPECT_EQ(info.rs1, c.rs1) << std::hex << c.word;
++    EXPECT_EQ(info.rs2, c.rs2) << std::hex << c.word;
++  }
++}
++
++}  // namespace
+diff --git a/cheriot/test/cheriot_top_test.cc b/cheriot/test/cheriot_top_test.cc
+new file mode 100644
+index 0000000..484f7d7
+--- /dev/null
++++ b/cheriot/test/cheriot_top_test.cc
+@@ -0,0 +1,57 @@
++// Copyright 2026 Google LLC
++//
++// Licensed under the Apache License, Version 2.0 (the "License");
++// you may not use this file except in compliance with the License.
++// You may obtain a copy of the License at
++//
++//     http://www.apache.org/licenses/LICENSE-2.0
++//
++// Unless required by applicable law or agreed to in writing, software
++// distributed under the License is distributed on an "AS IS" BASIS,
++// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++// See the License for the specific language governing permissions and
++// limitations under the License.
++
++#include "cheriot/cheriot_top.h"
++
++#include <cstdint>
++#include <memory>
++
++#include "absl/log/check.h"
++#include "cheriot/cheriot_decoder.h"
++#include "cheriot/cheriot_state.h"
++#include "googlemock/include/gmock/gmock.h"
++#include "mpact/sim/generic/data_buffer.h"
++#include "mpact/sim/util/memory/tagged_flat_demand_memory.h"
++
++namespace {
++
++using ::mpact::sim::cheriot::CheriotDecoder;
++using ::mpact::sim::cheriot::CheriotState;
++using ::mpact::sim::cheriot::CheriotTop;
++using ::mpact::sim::util::TaggedFlatDemandMemory;
++
++// Verify CheriotTop constructs, executes a step, and tears down cleanly
++// without leaking action-point objects or duplicate capability registers.
++TEST(CheriotTopTest, ConstructStepAndDestroyCleanly) {
++  auto mem = std::make_unique<TaggedFlatDemandMemory>(8);
++  auto state = std::make_unique<CheriotState>("test", mem.get());
++  auto decoder = std::make_unique<CheriotDecoder>(state.get(), mem.get());
++  auto top = std::make_unique<CheriotTop>("test", state.get(), decoder.get());
++
++  constexpr uint32_t kCode = 0x1000;
++  state->pcc()->ResetExecuteRoot();
++  state->pcc()->set_address(kCode);
++
++  auto* db = state->db_factory()->Allocate<uint32_t>(1);
++  db->Set<uint32_t>(0, 0x0000'0013);  // addi x0, x0, 0 (nop)
++  mem->Store(kCode, db);
++  db->DecRef();
++
++  auto res = top->Step(1);
++  CHECK_OK(res.status());
++  EXPECT_EQ(res.value(), 1);
++  EXPECT_EQ(state->pcc()->address(), kCode + 4);
++}
++
++}  // namespace
+diff --git a/cheriot/test/riscv_cheriot_instructions_test.cc b/cheriot/test/riscv_cheriot_instructions_test.cc
+index 35086f1..216044b 100644
+--- a/cheriot/test/riscv_cheriot_instructions_test.cc
++++ b/cheriot/test/riscv_cheriot_instructions_test.cc
+@@ -61,6 +61,7 @@ using ::mpact::sim::cheriot::CheriotCGetHigh;
+ using ::mpact::sim::cheriot::CheriotCGetLen;
+ using ::mpact::sim::cheriot::CheriotCGetPerm;
+ using ::mpact::sim::cheriot::CheriotCGetTag;
++using ::mpact::sim::cheriot::CheriotCGetTop;
+ using ::mpact::sim::cheriot::CheriotCGetType;
+ using ::mpact::sim::cheriot::CheriotCIncAddr;
+ using ::mpact::sim::cheriot::CheriotCJal;
+@@ -94,7 +95,15 @@ constexpr char kC4[] = "c14";
+ constexpr char kC5[] = "c15";
+ // Register number definitions.
+ constexpr int kC1Num = 11;
+-constexpr int kPccNum = 0b1'00000;
++constexpr int kMtccNum = 0b1'11100;
++
++// The object type as software reads it (CGetType, and the 3-bit field in
++// memory): the low 3 bits, with bit 3 set for a non-zero type on a
++// non-executable capability (CHERIoT-Sail encCapabilityToCapability).
++uint32_t ArchObjectType(uint32_t o_type, bool executable) {
++  o_type &= 0b111;
++  return (o_type != 0 && !executable) ? (o_type | 0b1000) : o_type;
++}
+ 
+ constexpr uint32_t kInstAddress = 0x2468;
+ constexpr uint32_t kMemAddress = 0x1000;
+@@ -1407,8 +1416,8 @@ TEST_F(RiscVCheriotInstructionsTest, CScStoreLocalCapViolationBackwardSentry) {
+   inst()->Execute(nullptr);
+   EXPECT_FALSE(trap_taken());
+   memory()->Load(kMemAddress + 0x200, db, tag_db, nullptr, nullptr);
+-  // Expect the tag to be cleared.
+-  EXPECT_EQ(tag_db->Get<uint8_t>(0), 0);
++  // A global backward sentry is stored like any other global capability.
++  EXPECT_EQ(tag_db->Get<uint8_t>(0), 1);
+   EXPECT_EQ(db->Get<uint32_t>(0), c3_reg()->address());
+   EXPECT_EQ(db->Get<uint32_t>(1), c3_reg()->Compress());
+ 
+@@ -1463,7 +1472,8 @@ TEST_F(RiscVCheriotInstructionsTest, CSeal) {
+   for (uint32_t o_type = 0; o_type < 18; o_type++) {
+     c2_reg()->set_address(o_type);
+     inst()->Execute(nullptr);
+-    EXPECT_EQ(c3_reg()->object_type(), o_type & 0b111);
++    EXPECT_EQ(ArchObjectType(c3_reg()->object_type(), false),
++              ArchObjectType(o_type, false));
+     // For executable or illegal object types the tag will be false.
+     if ((o_type <= 8) || (o_type > 15)) {
+       EXPECT_FALSE(c3_reg()->tag());
+@@ -1476,7 +1486,8 @@ TEST_F(RiscVCheriotInstructionsTest, CSeal) {
+   for (uint32_t o_type = 0; o_type < 18; o_type++) {
+     c2_reg()->set_address(o_type);
+     inst()->Execute(nullptr);
+-    EXPECT_EQ(c3_reg()->object_type(), o_type & 0b111);
++    EXPECT_EQ(ArchObjectType(c3_reg()->object_type(), true),
++              ArchObjectType(o_type, true));
+     // For executable object types the tag should be true.
+     if ((o_type == OT::kInterruptInheritingSentry) ||
+         (o_type == OT::kInterruptDisablingForwardSentry) ||
+@@ -1495,17 +1506,138 @@ TEST_F(RiscVCheriotInstructionsTest, CSeal) {
+   c2_reg()->set_address(14);
+   c1_reg()->ResetMemoryRoot();
+   inst()->Execute(nullptr);
+-  EXPECT_EQ(c3_reg()->object_type(), 14 & 0b111);
++  EXPECT_EQ(ArchObjectType(c3_reg()->object_type(), false),
++            ArchObjectType(14, false));
+   EXPECT_FALSE(c3_reg()->tag());
+   // Attempt sealing using a sealed capability.
+   c2_reg()->ResetSealingRoot();
+   c2_reg()->set_address(kDataSeal10);
+   EXPECT_TRUE(c2_reg()->Seal(*(state()->sealing_root()), kDataSeal10).ok());
+   inst()->Execute(nullptr);
+-  EXPECT_EQ(c3_reg()->object_type(), 10 & 0b111);
++  EXPECT_EQ(ArchObjectType(c3_reg()->object_type(), false),
++            ArchObjectType(10, false));
+   EXPECT_FALSE(c3_reg()->tag());
+ }
+ 
++// An integer write leaves a register null (WriteCapIntResult). Architecturally
++// it holds the value with all-zero metadata, as CSetHigh with rs2 = 0 makes it.
++// Every instruction that copies cs1 and then changes cd must give the same
++// result for both forms of cs1.
++struct CapFields {
++  bool tag;
++  uint32_t address;
++  uint32_t base;
++  uint64_t top;
++  uint32_t permissions;
++  uint32_t object_type;
++  uint32_t compressed;
++  bool operator==(const CapFields& o) const {
++    return tag == o.tag && address == o.address && base == o.base &&
++           top == o.top && permissions == o.permissions &&
++           object_type == o.object_type && compressed == o.compressed;
++  }
++};
++
++static CapFields Fields(const CheriotRegister* reg) {
++  return {reg->tag(),         reg->address(),     reg->base(),    reg->top(),
++          reg->permissions(), reg->object_type(), reg->Compress()};
++}
++
++static void WriteInteger(CheriotRegister* reg, uint32_t value) {
++  reg->data_buffer()->Set<uint32_t>(0, value);
++  reg->Invalidate();
++  reg->set_is_null();
++}
++
++TEST_F(RiscVCheriotInstructionsTest, CSealIntegerSource) {
++  inst()->set_semantic_function(&CheriotCSeal);
++  AppendCapabilityOperands(inst(), {kC1, kC2}, {kC3});
++  c2_reg()->ResetSealingRoot();
++  c2_reg()->set_address(kDataSeal10);
++  for (uint32_t value : {0x0u, 0x1234u, 0x8000'0001u}) {
++    c1_reg()->Expand(value, 0, /*tag=*/false);
++    inst()->Execute(nullptr);
++    CapFields expected = Fields(c3_reg());
++    EXPECT_NE(expected.object_type, 0u);  // The reference is sealed.
++    EXPECT_FALSE(expected.tag);
++    WriteInteger(c1_reg(), value);
++    inst()->Execute(nullptr);
++    EXPECT_TRUE(Fields(c3_reg()) == expected) << absl::StrFormat(
++        "value %08x: object type %u, expected %u; compressed %08x, expected "
++        "%08x",
++        value, c3_reg()->object_type(), expected.object_type,
++        c3_reg()->Compress(), expected.compressed);
++  }
++}
++
++// The same check with cd == cs1 (CopyFrom returns early on a self-copy).
++TEST_F(RiscVCheriotInstructionsTest, CSealIntegerSourceInPlace) {
++  inst()->set_semantic_function(&CheriotCSeal);
++  AppendCapabilityOperands(inst(), {kC1, kC2}, {kC1});
++  c2_reg()->ResetSealingRoot();
++  c2_reg()->set_address(kDataSeal10);
++  c1_reg()->Expand(0x1234, 0, /*tag=*/false);
++  inst()->Execute(nullptr);
++  CapFields expected = Fields(c1_reg());
++  WriteInteger(c1_reg(), 0x1234);
++  inst()->Execute(nullptr);
++  EXPECT_TRUE(Fields(c1_reg()) == expected)
++      << "object type " << c1_reg()->object_type() << ", expected "
++      << expected.object_type;
++}
++
++// The other instructions that copy cs1 and then change cd: each with an
++// integer-written cs1 against the same value with zero metadata.
++TEST_F(RiscVCheriotInstructionsTest, IntegerSourceLikeZeroMetadata) {
++  struct Case {
++    const char* name;
++    void (*semantic)(const Instruction*);
++    uint32_t rs2;  // c2's address: increment, address, length or mask
++    bool seal_root;
++  };
++  const Case cases[] = {
++      {"CAndPerm", &CheriotCAndPerm, 0xffff'ffff, false},
++      {"CAndPerm none", &CheriotCAndPerm, 0, false},
++      {"CClearTag", &CheriotCClearTag, 0, false},
++      {"CIncAddr", &CheriotCIncAddr, 0x10, false},
++      {"CIncAddr far", &CheriotCIncAddr, 0x1'0000, false},
++      {"CMove", &CheriotCMove, 0, false},
++      {"CSetAddr", &CheriotCSetAddr, 0x5678, false},
++      {"CSetBounds", &CheriotCSetBounds, 0x40, false},
++      {"CSetBoundsExact", &CheriotCSetBoundsExact, 0x40, false},
++      {"CSetBoundsRoundDown", &CheriotCSetBoundsRoundDown, 0x40, false},
++      {"CSeal", &CheriotCSeal, kDataSeal10, true},
++      {"CUnseal", &CheriotCUnseal, kDataSeal10, true},
++  };
++  AppendCapabilityOperands(inst(), {kC1, kC2}, {kC3});
++  for (const Case& c : cases) {
++    inst()->set_semantic_function(c.semantic);
++    for (uint32_t value : {0x0u, 0x1234u, 0x8000'01ffu}) {
++      if (c.seal_root) {
++        c2_reg()->ResetSealingRoot();
++      } else {
++        c2_reg()->ResetNull();
++      }
++      c2_reg()->set_address(c.rs2);
++      c1_reg()->Expand(value, 0, /*tag=*/false);
++      inst()->Execute(nullptr);
++      CapFields expected = Fields(c3_reg());
++      WriteInteger(c1_reg(), value);
++      inst()->Execute(nullptr);
++      CapFields actual = Fields(c3_reg());
++      EXPECT_TRUE(actual == expected) << absl::StrFormat(
++          "%s, value %08x: tag %d/%d address %08x/%08x base %08x/%08x top "
++          "%09x/%09x perms %08x/%08x otype %u/%u compressed %08x/%08x "
++          "(integer source/zero metadata)",
++          c.name, value, actual.tag, expected.tag, actual.address,
++          expected.address, actual.base, expected.base, actual.top,
++          expected.top, actual.permissions, expected.permissions,
++          actual.object_type, expected.object_type, actual.compressed,
++          expected.compressed);
++    }
++  }
++}
++
+ TEST_F(RiscVCheriotInstructionsTest, CSetAddr) {
+   inst()->set_semantic_function(&CheriotCSetAddr);
+   AppendCapabilityOperands(inst(), {kC1, kC2}, {kC3});
+@@ -1722,7 +1854,7 @@ TEST_F(RiscVCheriotInstructionsTest, CSpecialR) {
+ 
+ TEST_F(RiscVCheriotInstructionsTest, CSpecialRException) {
+   inst()->set_semantic_function(&CheriotCSpecialR);
+-  AppendCapabilityOperands(inst(), {kC1}, {kC3});
++  AppendCapabilityOperands(inst(), {"mtcc"}, {kC3});
+   c1_reg()->ResetMemoryRoot();
+   // Remove system registers access permission.
+   state()->pcc()->ClearPermissions(PB::kPermitAccessSystemRegisters);
+@@ -1732,8 +1864,10 @@ TEST_F(RiscVCheriotInstructionsTest, CSpecialRException) {
+   EXPECT_TRUE(trap_taken());
+   EXPECT_FALSE(trap_is_interrupt());
+   EXPECT_EQ(trap_epc(), kInstAddress);
++  // mtval names the special register (S = 1, index 28), not PCC: ISA, mtval of
++  // a CHERI exception; CHERIoT-Sail CSpecialRW uses index 0b1 @ scr.
+   EXPECT_EQ(trap_value(),
+-            kPccNum << 5 | *CH_EC::kCapExPermitAccessSystemRegistersViolation);
++            kMtccNum << 5 | *CH_EC::kCapExPermitAccessSystemRegistersViolation);
+   EXPECT_EQ(trap_exception_code(), CheriotState::kCheriExceptionCode);
+   EXPECT_EQ(inst(), trap_inst());
+ }
+@@ -1751,7 +1885,7 @@ TEST_F(RiscVCheriotInstructionsTest, CSpecialRW) {
+ 
+ TEST_F(RiscVCheriotInstructionsTest, CSpecialRWException) {
+   inst()->set_semantic_function(&CheriotCSpecialRW);
+-  AppendCapabilityOperands(inst(), {kC1, kC2}, {kC3});
++  AppendCapabilityOperands(inst(), {kC1, "mtcc"}, {kC3});
+   c1_reg()->ResetMemoryRoot();
+   c2_reg()->ResetSealingRoot();
+   // Remove system registers access permission.
+@@ -1762,8 +1896,10 @@ TEST_F(RiscVCheriotInstructionsTest, CSpecialRWException) {
+   EXPECT_TRUE(trap_taken());
+   EXPECT_FALSE(trap_is_interrupt());
+   EXPECT_EQ(trap_epc(), kInstAddress);
++  // mtval names the special register (S = 1, index 28), not PCC: ISA, mtval of
++  // a CHERI exception; CHERIoT-Sail CSpecialRW uses index 0b1 @ scr.
+   EXPECT_EQ(trap_value(),
+-            kPccNum << 5 | *CH_EC::kCapExPermitAccessSystemRegistersViolation);
++            kMtccNum << 5 | *CH_EC::kCapExPermitAccessSystemRegistersViolation);
+   EXPECT_EQ(trap_exception_code(), CheriotState::kCheriExceptionCode);
+   EXPECT_EQ(inst(), trap_inst());
+ }
+@@ -1850,14 +1986,17 @@ TEST_F(RiscVCheriotInstructionsTest, CUnseal) {
+   EXPECT_NE(c3_reg()->permissions(), c1_reg()->permissions());
+   EXPECT_EQ(c3_reg()->permissions() | PB::kPermitGlobal,
+             c1_reg()->permissions());
+-  // Set the wrong unsealing value.
++  // An authority whose bounds do not contain the object type (CHERIoT-Sail: the
++  // type must lie within cs2's bounds; the address of cs2 is not used).
+   c2_reg()->ResetSealingRoot();
+   c2_reg()->set_address(11);
++  EXPECT_TRUE(c2_reg()->SetBounds(11, 2));
+   inst()->Execute(nullptr);
+   EXPECT_EQ(c3_reg()->object_type(), OT::kUnsealed);
+   EXPECT_FALSE(c3_reg()->tag());
+   EXPECT_EQ(c3_reg()->permissions(), c1_reg()->permissions());
+   // If c2 is sealed it fails.
++  c2_reg()->ResetSealingRoot();
+   c2_reg()->set_address(kDataSeal10);
+   EXPECT_TRUE(c2_reg()->Seal(*(state()->sealing_root()), kDataSeal10).ok());
+   inst()->Execute(nullptr);
+@@ -1866,4 +2005,206 @@ TEST_F(RiscVCheriotInstructionsTest, CUnseal) {
+   EXPECT_EQ(c3_reg()->permissions(), c1_reg()->permissions());
+ }
+ 
++// CAndPerm on a sealed capability. ISA, CAndPerm: "If cs1 was sealed and rs2
++// codes for clearing anything other than Permit_Global, then cd.tag is
++// cleared." CHERIoT-Sail keeps the tag when the mask is all ones or all ones
++// except Permit_Global, and clears it otherwise. Before: every sealed source
++// gave an untagged result, so a sealed capability could not drop Permit_Global.
++// Expected: both masks keep the tag and the object type; any other cleared
++// permission clears the tag.
++TEST_F(RiscVCheriotInstructionsTest, CAndPermSealedOnlyGlobalCleared) {
++  inst()->set_semantic_function(&CheriotCAndPerm);
++  AppendCapabilityOperands(inst(), {kC1, kC2}, {kC3});
++  for (uint32_t mask :
++       {static_cast<uint32_t>(PB::kPermitMask),
++        static_cast<uint32_t>(PB::kPermitMask & ~PB::kPermitGlobal)}) {
++    c1_reg()->ResetMemoryRoot();
++    CHECK_OK(c1_reg()->Seal(*state()->sealing_root(), kDataSeal10));
++    c2_reg()->set_address(mask);
++    inst()->Execute(nullptr);
++    EXPECT_TRUE(c3_reg()->tag()) << absl::StrFormat("mask %03x", mask);
++    EXPECT_EQ(c3_reg()->object_type(), kDataSeal10);
++    EXPECT_EQ(c3_reg()->permissions(), c1_reg()->permissions() & mask);
++  }
++  // Clearing Permit_Store as well clears the tag.
++  c2_reg()->set_address(PB::kPermitMask &
++                        ~(PB::kPermitGlobal | PB::kPermitStore));
++  inst()->Execute(nullptr);
++  EXPECT_FALSE(c3_reg()->tag());
++}
++
++// CSetBounds covers the requested range. ISA, CSetBounds: "If the resulting
++// capability cannot be represented exactly the base will be rounded down and
++// the length will be rounded up by the smallest amount needed to form a
++// representable capability covering the requested bounds." The bounds are those
++// of the 64-bit memory representation, so the check decodes the result's
++// metadata again (Expand of Compress), as a store and reload would. Example:
++// base 0x7fff3, length 0x3ff needs exponent 1, and rounding makes the length
++// 0x400, which needs exponent 2: base 0x7fff0, top 0x803f4. Before: after the
++// exponent was bumped, the top was rounded up by 2^1 (the old exponent) instead
++// of 2^2, giving top 0x803f2, which exponent 2 cannot encode; the encoded top
++// was 0x803f0, below the requested top 0x803f2. Expected: for every request in
++// the sweep, the decoded base <= requested base, the decoded top >= requested
++// top, they equal the register's own base and top, and the tag is kept (the
++// request lies inside the memory root).
++TEST_F(RiscVCheriotInstructionsTest, CSetBoundsCoversRequest) {
++  inst()->set_semantic_function(&CheriotCSetBounds);
++  AppendCapabilityOperands(inst(), {kC1, kC2}, {kC3});
++  int failures = 0;
++  std::string first;
++  for (uint32_t req_base : {0x1'0001u, 0x1'2345u, 0x7'fff3u}) {
++    for (uint32_t len = 0x1f0; len < 0x1000; len++) {
++      c1_reg()->ResetMemoryRoot();
++      c1_reg()->set_address(req_base);
++      c2_reg()->set_address(len);
++      inst()->Execute(nullptr);
++      uint64_t req_top = static_cast<uint64_t>(req_base) + len;
++      CheriotRegister decoded(state(), "decoded");
++      decoded.Expand(c3_reg()->address(), c3_reg()->Compress(),
++                     c3_reg()->tag());
++      if (decoded.base() > req_base || decoded.top() < req_top ||
++          !c3_reg()->tag() || decoded.base() != c3_reg()->base() ||
++          decoded.top() != c3_reg()->top()) {
++        if (failures++ == 0) {
++          first = absl::StrFormat(
++              "base 0x%x len 0x%x: register [0x%x, 0x%llx), encoded [0x%x, "
++              "0x%llx), tag %d",
++              req_base, len, c3_reg()->base(), c3_reg()->top(), decoded.base(),
++              decoded.top(), c3_reg()->tag());
++        }
++      }
++    }
++  }
++  EXPECT_EQ(failures, 0) << "first: " << first;
++}
++
++// CSetBounds past 2^32. CHERIoT-Sail computes the top with one bit more than
++// the address (setCapBounds), so a request ending above 2^32 gets that top and,
++// being outside the source's bounds, an untagged result. Example: base
++// 0xffffff01, length 0x3ff from the memory root. Exponent 1 rounds the length
++// to 0x400, which needs exponent 2: base 0xffffff00, top 0x1'0000'0300.
++// Before: on that exponent-bump path the top of a tagged source was clamped to
++// 2^32, giving [0xffffff00, 0x1'0000'0000), shorter than requested. Expected:
++// base 0xffffff00, top 0x1'0000'0300, no tag (the request ends above the root).
++TEST_F(RiscVCheriotInstructionsTest, CSetBoundsAbove4GiB) {
++  inst()->set_semantic_function(&CheriotCSetBounds);
++  AppendCapabilityOperands(inst(), {kC1, kC2}, {kC3});
++  c1_reg()->ResetMemoryRoot();
++  c1_reg()->set_address(0xffff'ff01);
++  c2_reg()->set_address(0x3ff);
++  inst()->Execute(nullptr);
++  EXPECT_EQ(c3_reg()->base(), 0xffff'ff00);
++  EXPECT_EQ(c3_reg()->top(), 0x1'0000'0300ULL);
++  EXPECT_FALSE(c3_reg()->tag());
++}
++
++// CGetTop and CGetLen saturate. ISA, CGetTop: "the actual top of capabilities
++// can be 2^32; CGetTop will return the maximum value of 2^32 - 1 in this case";
++// CHERIoT-Sail returns 0xffffffff for any top or length above it ("if top >
++// cap_max_addr then cap_max_addr"). Larger values occur on untagged
++// capabilities, here built with CSetBounds. Before: only exactly 2^32 was
++// saturated, larger values lost their upper bits. Expected: 0xffffffff for a
++// top of 0x1'0000'0100 and for a length above 2^32.
++TEST_F(RiscVCheriotInstructionsTest, CGetTopAndLenSaturate) {
++  // c3: untagged, base 0xffffff00, top 0x1'0000'0100.
++  inst()->set_semantic_function(&CheriotCSetBounds);
++  AppendCapabilityOperands(inst(), {kC1, kC2}, {kC3});
++  c1_reg()->ResetMemoryRoot();
++  c1_reg()->Invalidate();
++  c1_reg()->set_address(0xffff'ff00);
++  c2_reg()->set_address(0x200);
++  inst()->Execute(nullptr);
++  ASSERT_GT(c3_reg()->top(), 0xffff'ffffULL);
++  ResetInstruction(kInstSizeNormal);
++  inst()->set_semantic_function(&CheriotCGetTop);
++  AppendCapabilityOperands(inst(), {kC3}, {kC4});
++  inst()->Execute(nullptr);
++  EXPECT_EQ(c4_reg()->address(), 0xffff'ffff);
++  // c3: untagged, base 0x100, length 0xffffffff, rounded to a length above
++  // 2^32.
++  ResetInstruction(kInstSizeNormal);
++  inst()->set_semantic_function(&CheriotCSetBounds);
++  AppendCapabilityOperands(inst(), {kC1, kC2}, {kC3});
++  c1_reg()->set_address(0x100);
++  c2_reg()->set_address(0xffff'ffff);
++  inst()->Execute(nullptr);
++  ASSERT_GT(c3_reg()->top() - c3_reg()->base(), 0xffff'ffffULL);
++  ResetInstruction(kInstSizeNormal);
++  inst()->set_semantic_function(&CheriotCGetLen);
++  AppendCapabilityOperands(inst(), {kC3}, {kC4});
++  inst()->Execute(nullptr);
++  EXPECT_EQ(c4_reg()->address(), 0xffff'ffff);
++}
++
++// CSeal with a data object type, then CUnseal with the same authority. ISA,
++// CSeal: cd "is sealed with otype equal to the address field of capability
++// register cs2"; object types are 4 bits, data capabilities use 9 to 15
++// (CHERIoT-Sail CSeal). Before: only 3 bits were kept, so type 10 was stored as
++// 2 and unsealing with the authority that sealed it failed. Expected: for each
++// type 9 to 15 the sealed capability is tagged and has that type, and unsealing
++// it with the sealing root at that address gives back a tagged, unsealed
++// capability.
++TEST_F(RiscVCheriotInstructionsTest, CSealDataTypeRoundTrip) {
++  for (uint32_t o_type = 9; o_type <= 15; o_type++) {
++    ResetInstruction(kInstSizeNormal);
++    inst()->set_semantic_function(&CheriotCSeal);
++    AppendCapabilityOperands(inst(), {kC1, kC2}, {kC3});
++    c1_reg()->ResetMemoryRoot();
++    c2_reg()->ResetSealingRoot();
++    c2_reg()->set_address(o_type);
++    inst()->Execute(nullptr);
++    EXPECT_TRUE(c3_reg()->tag()) << o_type;
++    EXPECT_EQ(c3_reg()->object_type(), o_type);
++    ResetInstruction(kInstSizeNormal);
++    inst()->set_semantic_function(&CheriotCUnseal);
++    AppendCapabilityOperands(inst(), {kC3, kC2}, {kC4});
++    inst()->Execute(nullptr);
++    EXPECT_TRUE(c4_reg()->tag()) << o_type;
++    EXPECT_EQ(c4_reg()->object_type(), OT::kUnsealed);
++  }
++}
++
++// CUnseal authority. ISA, CUnseal: "If cs2 is unable to authorize the unsealing
++// (because cs1.otype is not within the bounds of cs2), the tag field of cd is
++// cleared."; CHERIoT-Sail checks inCapBounds(cs2, cs1.otype, 1) and does not
++// use cs2's address. Before: the address of cs2 had to equal the object type
++// and lie within cs2's bounds. Expected: the sealing root at address 11 unseals
++// type 10 (in bounds); an authority with bounds [11, 13) at address 10 does not
++// (10 is outside its bounds).
++TEST_F(RiscVCheriotInstructionsTest, CUnsealChecksTypeInBounds) {
++  inst()->set_semantic_function(&CheriotCUnseal);
++  AppendCapabilityOperands(inst(), {kC1, kC2}, {kC3});
++  c1_reg()->ResetMemoryRoot();
++  CHECK_OK(c1_reg()->Seal(*state()->sealing_root(), kDataSeal10));
++  c2_reg()->ResetSealingRoot();
++  c2_reg()->set_address(11);
++  inst()->Execute(nullptr);
++  EXPECT_TRUE(c3_reg()->tag());
++  EXPECT_EQ(c3_reg()->object_type(), OT::kUnsealed);
++  c2_reg()->ResetSealingRoot();
++  c2_reg()->set_address(11);
++  EXPECT_TRUE(c2_reg()->SetBounds(11, 2));
++  c2_reg()->set_address(kDataSeal10);
++  inst()->Execute(nullptr);
++  EXPECT_FALSE(c3_reg()->tag());
++}
++
++// CSetEqualExact compares the address. ISA, CSetEqualExact: rd is 1 "if the tag
++// fields and in-memory representations of capability registers cs1 and cs2 are
++// identical"; the in-memory representation is all 64 bits, address included.
++// Before: only the tag and the 32 metadata bits were compared. Expected: two
++// memory roots that differ only in the address compare 0.
++TEST_F(RiscVCheriotInstructionsTest, CSetEqualExactComparesAddress) {
++  inst()->set_semantic_function(&CheriotCSetEqualExact);
++  AppendCapabilityOperands(inst(), {kC1, kC2}, {kC3});
++  c1_reg()->ResetMemoryRoot();
++  c2_reg()->ResetMemoryRoot();
++  c2_reg()->set_address(kMemAddress);
++  inst()->Execute(nullptr);
++  EXPECT_EQ(c3_reg()->address(), 0);
++  c1_reg()->set_address(kMemAddress);
++  inst()->Execute(nullptr);
++  EXPECT_EQ(c3_reg()->address(), 1);
++}
++
+ }  // namespace

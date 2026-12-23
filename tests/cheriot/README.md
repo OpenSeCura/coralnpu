@@ -96,7 +96,7 @@ git clone --depth=1 --branch secure-coral-demo \
 ```
 
 Build `mpact_secure_coral` and run the patched simulator unit tests (expected:
-28/28 passed):
+30/30 passed):
 
 ```bash
 cd "$CORALNPU_DIR"

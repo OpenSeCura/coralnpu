@@ -550,10 +550,10 @@ index 31d2c9f..2b69c28 100644
  void Vfncvtfxuw(const Instruction* inst);
  // Signed integer to narrower FP.
 diff --git a/cheriot/test/BUILD b/cheriot/test/BUILD
-index 821ae3b..339ce95 100644
+index c117fa6..d0c69cc 100644
 --- a/cheriot/test/BUILD
 +++ b/cheriot/test/BUILD
-@@ -125,8 +125,11 @@ cc_test(
+@@ -143,8 +143,11 @@ cc_test(
          "//cheriot:instruction_helpers",
          "//cheriot:riscv_cheriot_f",
          "@com_google_googletest//:gtest_main",
@@ -565,7 +565,7 @@ index 821ae3b..339ce95 100644
          "@mpact-sim//mpact/sim/util/memory",
      ],
  )
-@@ -255,9 +258,11 @@ cc_test(
+@@ -273,9 +276,11 @@ cc_test(
      srcs = ["cheriot_rvv_fp_decoder_test.cc"],
      deps = [
          "//cheriot:cheriot_state",
@@ -577,7 +577,7 @@ index 821ae3b..339ce95 100644
          "@mpact-riscv//riscv:riscv_state",
          "@mpact-sim//mpact/sim/generic:core",
          "@mpact-sim//mpact/sim/generic:instruction",
-@@ -451,8 +456,6 @@ cc_test(
+@@ -469,8 +474,6 @@ cc_test(
      deps = [
          ":riscv_cheriot_vector_fp_test_utilities",
          ":riscv_cheriot_vector_instructions_test_base",
@@ -586,7 +586,7 @@ index 821ae3b..339ce95 100644
          "//cheriot:riscv_cheriot_vector_fp",
          "@abseil-cpp//absl/random",
          "@abseil-cpp//absl/strings",
-@@ -460,7 +463,6 @@ cc_test(
+@@ -478,7 +481,6 @@ cc_test(
          "@com_google_googletest//:gtest_main",
          "@mpact-riscv//riscv:riscv_fp_state",
          "@mpact-riscv//riscv:riscv_state",
@@ -594,7 +594,7 @@ index 821ae3b..339ce95 100644
          "@mpact-sim//mpact/sim/generic:instruction",
          "@mpact-sim//mpact/sim/generic:type_helpers",
      ],
-@@ -482,10 +484,7 @@ cc_test(
+@@ -500,10 +502,7 @@ cc_test(
      deps = [
          ":riscv_cheriot_vector_fp_test_utilities",
          ":riscv_cheriot_vector_instructions_test_base",
