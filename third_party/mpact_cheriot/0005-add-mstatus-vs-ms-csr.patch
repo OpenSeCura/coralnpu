@@ -487,10 +487,18 @@ index b6bdeb9..4038be5 100644
 +
  }  // namespace
 diff --git a/cheriot/test/riscv_cheriot_vector_memory_instructions_test.cc b/cheriot/test/riscv_cheriot_vector_memory_instructions_test.cc
-index adca814..9b4cc6f 100644
+index adca814..11d4f49 100644
 --- a/cheriot/test/riscv_cheriot_vector_memory_instructions_test.cc
 +++ b/cheriot/test/riscv_cheriot_vector_memory_instructions_test.cc
-@@ -2315,4 +2315,49 @@ TEST_F(RiscVCheriotVInstructionsTest, VlSegmentIndexedWriteOnlyTraps) {
+@@ -19,6 +19,7 @@
+ #include <cstring>
+ #include <functional>
+ #include <ios>
++#include <memory>
+ #include <string>
+ #include <type_traits>
+ #include <vector>
+@@ -2315,4 +2316,49 @@ TEST_F(RiscVCheriotVInstructionsTest, VlSegmentIndexedWriteOnlyTraps) {
    }
    CheckLoadWriteOnlyTraps();
  }

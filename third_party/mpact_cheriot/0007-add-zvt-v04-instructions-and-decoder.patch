@@ -2125,10 +2125,10 @@ index 56c4efc..81e684a 100644
      size = "small",
 diff --git a/cheriot/test/cheriot_zvt_test.cc b/cheriot/test/cheriot_zvt_test.cc
 new file mode 100644
-index 0000000..52b70af
+index 0000000..a62f3ef
 --- /dev/null
 +++ b/cheriot/test/cheriot_zvt_test.cc
-@@ -0,0 +1,1229 @@
+@@ -0,0 +1,1228 @@
 +// Copyright 2026 Google LLC
 +//
 +// Licensed under the Apache License, Version 2.0 (the "License");
@@ -2148,7 +2148,6 @@ index 0000000..52b70af
 +#include <memory>
 +#include <string>
 +#include <utility>
-+#include <vector>
 +
 +#include "absl/base/casts.h"
 +#include "absl/log/log_sink_registry.h"
